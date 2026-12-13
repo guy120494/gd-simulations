@@ -174,8 +174,11 @@ Run C also uses these output-weight initializations (trainable mode only):
 | B   | 200 He seeds that completed both modes in A (seed 2026) + 32 box, both modes   | 10^9  | 0.05          |
 | C   | first 2,000 He + 32 box, trainable only, four ( v ) initializations            | 10^7  | 0.05          |
 | D   | first 2,000 He + 32 box, fixed and trainable                                   | 10^7  | 0.01 and 0.1  |
+| E   | B's 200 He seeds + 32 box, both modes, data ( (-r, -1), (r, 1) ) for each r in `--radii` | 10^9  | 0.05          |
 
-Run B reads `results_A/trajectories.npz` and keeps He seeds whose fixed and trainable runs both completed.
+Runs B and E use the 200 He seeds listed in `configs/rate_seeds.json`. They were drawn (seed 2026) from the He seeds whose fixed and trainable runs both completed in run A, so neither run needs `results_A` to start.
+
+Run E repeats run B with the data moved to ( (-r, -1) ) and ( (r, 1) ). The largest possible margin is then ( r ), so gap = ( r - \text{margin} ), and the analysis compares gap / ( r ). It uses the same He seeds as B (`configs/rate_seeds.json`); at ( r \ne 1 ) some of them can fail the loss filter. Pairs are formed per ( r ). Run E has no ( r = 1 ) runs by default: `analyze.py` takes ( r = 1 ) from run B when the checkpoints match. With ( r = 1 ) the kernel reproduces run B bit for bit.
 
 ---
 
@@ -193,7 +196,15 @@ Then, in order:
 python run_experiment.py B
 python run_experiment.py C
 python run_experiment.py D
+python run_experiment.py E --radii 0.5 2
 python analyze.py
+```
+
+Run E with a smaller step budget and its own output directory, for a quick look:
+
+```bash
+python run_experiment.py E --radii 0.5 0.9 1 2 --steps 1e7 --out results_E_pilot
+python analyze.py --e-dir results_E_pilot
 ```
 
 `python run_experiment.py test` builds the kernel and runs the self-tests only.
@@ -208,8 +219,11 @@ python run_experiment.py A --workers 12
 
 | Argument   | Description                                                                 |
 | ---------- | --------------------------------------------------------------------------- |
-| `exp`      | `test`, `A`, `B`, `C`, `D`, or `calibrate`                                  |
+| `exp`      | `test`, `A`, `B`, `C`, `D`, `E`, or `calibrate`                             |
 | `--workers`| Thread pool size for training. Default: `os.cpu_count()`                    |
+| `--radii`  | Run E: data radii ( r ). Default: `0.5 2`                                    |
+| `--steps`  | Override the step budget, for example `1e7`                                 |
+| `--out`    | Output directory. Default: `results_<exp>`                                  |
 
 `calibrate` times a single run of ( 10^8 ) steps and prints steps per second.
 
@@ -217,14 +231,16 @@ python run_experiment.py A --workers 12
 
 # Output Files — Trainable Output Weights
 
-Each run writes a directory `results_A`, `results_B`, `results_C`, or `results_D`:
+Each run writes a directory `results_A`, `results_B`, `results_C`, `results_D`, or `results_E`:
 
-* `trajectories.npz` — checkpoints, parameters, loss, margin, gap, status, stop step, and the run config
+* `trajectories.npz` — checkpoints, parameters, loss, margin, gap, status, stop step, and the run config (including the data radius `radius`)
 * `runs.csv` — one row per run: config, status, initial and final parameters, final loss and margin, gap at each decade from ( 10^3 ) onward
 * `checkpoints_decades.csv` — completed runs at ( t = 0 ) and at each decade
 * `meta.json` — step budget, run counts, timings, machine, and validation checks
 
 `python analyze.py` reads those directories and writes `summary.json` and the figures under `figures/`.
+
+`python analyze.py --tex` additionally converts each figure to editable pgfplots/TikZ code with `matplot2tikz` (the same library as `plot_dist_comparison.py`), `figures/tikz/<name>.tex`, and writes a standalone `figures/figures.tex` that inputs them all (`cd figures; pdflatex figures.tex`). The TikZ files need `pgfplots` with the `groupplots` library. The curve plots (A, B, C) show the mean with a ± ½ std band with a logarithmic x-axis and a linear y-axis (the y-axis is linear in `plot_dist_comparison.py` too).
 
 ---
 

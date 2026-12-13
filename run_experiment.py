@@ -6,11 +6,13 @@ Usage (from this directory):
     python run_experiment.py B             # rate run: 200 He pairs from A + 32 box, 1e9 steps
     python run_experiment.py C             # output-weight initialisation variants
     python run_experiment.py D             # learning-rate sensitivity
+    python run_experiment.py E             # rate run of B with data (-r,-1),(r,1), r in --radii
     python analyze.py                      # figures + summary from results_*/
 
 Model, data, loss, optimiser and margin are identical to the pilot
 (../Trainable_Output_Weights_Pilot): f(x)=v1 ReLU(w1 x+b1)+v2 ReLU(w2 x+b2),
 data (-1,-1),(1,1), mean exponential loss, simultaneous full-batch GD in float64.
+Run E moves the data to (-r,-1),(r,1); the largest possible margin is then r and gap = r - margin.
 Runs whose loss is not below 0.5 at step 10,000 are stopped (status 1).
 Parallelism: one compiled kernel call per run, dispatched from a thread pool
 (ctypes releases the GIL), so OpenMP is not required.
@@ -42,27 +44,28 @@ def outputs(p, x):
     return p[4]*np.maximum(p[0]*x+p[1], 0) + p[5]*np.maximum(p[2]*x+p[3], 0)
 
 
-def loss_grad(p):
-    x = np.array([-1., 1.])
+def loss_grad(p, r=1.):
+    """Mean exponential loss and its gradient on the data (-r,-1),(r,1)."""
+    x, y = np.array([-r, r]), np.array([-1., 1.])
     w, b, v = p[[0, 2]], p[[1, 3]], p[4:6]
     z = x[:, None]*w+b
-    r = np.maximum(z, 0.)
-    f = r@v
-    factors = np.exp(-x*f)
-    d = -0.5*x*factors
+    h = np.maximum(z, 0.)
+    f = h@v
+    factors = np.exp(-y*f)
+    d = -0.5*y*factors
     gh = d[:, None]*v*(z > 0)
     grad = np.empty(6)
     grad[[0, 2]] = (gh*x[:, None]).sum(0)
     grad[[1, 3]] = gh.sum(0)
-    grad[4:6] = d@r
+    grad[4:6] = d@h
     return float(factors.mean()), grad
 
 
-def exact_margin(p):
-    """Distance from the nearest training point to the zero set (pilot routine, unchanged)."""
+def exact_margin(p, r=1.):
+    """Distance from the nearest training point (-r or r) to the zero set (pilot routine, r added)."""
     if not np.all(np.isfinite(p)):
         return np.nan
-    f = outputs(p, [-1., 1.])
+    f = outputs(p, [-r, r])
     if not (f[0] < 0 < f[1]):
         return 0.
     cuts = sorted(set(-p[j+1]/p[j] for j in (0, 2) if p[j] != 0))
@@ -77,64 +80,89 @@ def exact_margin(p):
         intercept = np.sum(p[4:6]*p[[1, 3]]*active)
         if slope == 0.:
             if intercept == 0.:
-                distances.extend(abs(x-np.clip(x, lo, hi)) for x in (-1., 1.))
+                distances.extend(abs(x-np.clip(x, lo, hi)) for x in (-r, r))
         else:
             root = -intercept/slope
             tol = 1e-12*(1+abs(root))
             if lo-tol <= root <= hi+tol:
                 root = np.clip(root, lo, hi)
-                distances.extend(abs(x-root) for x in (-1., 1.))
+                distances.extend(abs(x-root) for x in (-r, r))
     if not distances:
         raise AssertionError('Opposite labels but no zero found')
     margin = min(distances)
-    if not -1e-10 <= margin <= 1+1e-10:
+    if not -1e-10 <= margin <= r*(1+1e-10):
         raise AssertionError(('Invalid margin', p, margin))
-    return float(np.clip(margin, 0., 1.))
+    return float(np.clip(margin, 0., r))
 
 
-def _measure_block(block):
-    """Loss and exact margin for an array (runs, checkpoints, 6). Worker for a process pool."""
+def _measure_block(args):
+    """Loss and exact margin for an array (runs, checkpoints, 6) and its radii. Worker for a process pool."""
+    block, radii = args
     losses = np.full(block.shape[:2], np.nan)
     margins = losses.copy()
     for i in range(block.shape[0]):
         for j in range(block.shape[1]):
             p = block[i, j]
             if np.all(np.isfinite(p)):
-                losses[i, j] = loss_grad(p)[0]
-                margins[i, j] = exact_margin(p)
+                losses[i, j] = loss_grad(p, radii[i])[0]
+                margins[i, j] = exact_margin(p, radii[i])
     return losses, margins
 
 
 # ----------------------------------------------------------------------------- kernel
+def find_vcvars():
+    """Locate vcvars64.bat of a Visual Studio / Build Tools install (Windows)."""
+    pf = os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')
+    vswhere = Path(pf)/'Microsoft Visual Studio'/'Installer'/'vswhere.exe'
+    if vswhere.exists():
+        r = subprocess.run([str(vswhere), '-latest', '-products', '*', '-property', 'installationPath'],
+                           capture_output=True, text=True)
+        path = Path(r.stdout.strip())/'VC'/'Auxiliary'/'Build'/'vcvars64.bat'
+        if r.stdout.strip() and path.exists():
+            return path
+    raise RuntimeError('No C++ compiler: install Visual Studio Build Tools (C++ workload) or set CXX')
+
+
 def build_kernel():
     build = ROOT/'build'
     build.mkdir(exist_ok=True)
-    lib = build/'train_kernel.so'
-    cxx = os.environ.get('CXX', 'c++')
-    cmd = [cxx, '-O3', '-std=c++17', '-shared', '-fPIC', str(ROOT/'train_kernel.cpp'), '-o', str(lib)]
-    subprocess.run(cmd, check=True)
+    src = str(ROOT/'train_kernel.cpp')
+    if platform.system() == 'Windows' and 'CXX' not in os.environ:
+        # MSVC (Visual Studio Build Tools): cl needs the vcvars64 environment.
+        lib = build/'train_kernel.dll'
+        vcvars = find_vcvars()
+        cl = f'cl /nologo /O2 /EHsc /std:c++17 /LD "{src}" /Fo"{build}\\\\" /Fe"{lib}"'
+        bat = build/'build.bat'
+        bat.write_text(f'@echo off\ncall "{vcvars}" >nul\n{cl}\n')
+        cmd = [str(bat)]
+        subprocess.run(cmd, check=True, cwd=build)
+    else:
+        lib = build/('train_kernel.dll' if platform.system() == 'Windows' else 'train_kernel.so')
+        cxx = os.environ.get('CXX', 'c++')
+        cmd = [cxx, '-O3', '-std=c++17', '-shared', '-fPIC', src, '-o', str(lib)]
+        subprocess.run(cmd, check=True)
     kernel = ctypes.CDLL(str(lib)).train_batch
     dptr = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
     iptr = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
     lptr = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')
-    kernel.argtypes = [dptr, dptr, iptr, ctypes.c_int, lptr, ctypes.c_int,
+    kernel.argtypes = [dptr, dptr, dptr, iptr, ctypes.c_int, lptr, ctypes.c_int,
                        ctypes.c_int64, ctypes.c_double, ctypes.c_int, dptr, iptr, lptr]
     kernel.restype = None
     return kernel, cmd
 
 
-def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP):
+def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP, r=1.):
     k = len(checkpoints)
     snaps = np.full((1, k, 6), np.nan)
     status = np.zeros(1, dtype=np.int32)
     stop = np.zeros(1, dtype=np.int64)
     kernel(np.ascontiguousarray([p], dtype=np.float64), np.array([lr], dtype=np.float64),
-           np.array([mode], dtype=np.int32), 1, checkpoints, k, filter_step, FILTER_LOSS, 1,
+           np.array([r], dtype=np.float64), np.array([mode], dtype=np.int32), 1, checkpoints, k, filter_step, FILTER_LOSS, 1,
            snaps, status, stop)
     return snaps[0], int(status[0]), int(stop[0])
 
 
-def run_all(kernel, initial, lrs, modes, checkpoints, workers, label):
+def run_all(kernel, initial, lrs, modes, radii, checkpoints, workers, label):
     n, k = len(initial), len(checkpoints)
     checkpoints = np.ascontiguousarray(checkpoints, dtype=np.int64)
     params = np.full((n, k, 6), np.nan)
@@ -143,7 +171,7 @@ def run_all(kernel, initial, lrs, modes, checkpoints, workers, label):
     t0 = time.perf_counter()
     done = 0
     with ThreadPoolExecutor(workers) as ex:
-        futures = {ex.submit(run_one, kernel, initial[i], lrs[i], modes[i], checkpoints): i
+        futures = {ex.submit(run_one, kernel, initial[i], lrs[i], modes[i], checkpoints, FILTER_STEP, radii[i]): i
                    for i in range(n)}
         for fut in as_completed(futures):
             i = futures[fut]
@@ -201,8 +229,56 @@ def self_test(kernel):
     tests = dict(finite_difference_max_relative_error=max_fd,
                  compiled_vs_numpy_max_absolute_error=max_ref,
                  independently_checked_random_margins=checked)
+    tests.update(radius_test(kernel))
     tests.update(paper_init_check())
     return tests
+
+
+def radius_test(kernel, radii=(.5, 2.)):
+    """Same checks as self_test for data (-r,-1),(r,1) with r != 1 (run E)."""
+    rng = np.random.default_rng(97531)
+    max_fd = max_ref = 0.
+    checked = 0
+    for r in radii:
+        for trial in range(10):
+            p = rng.normal(size=6)
+            _, grad = loss_grad(p, r)
+            fd = np.array([(loss_grad(p+e, r)[0]-loss_grad(p-e, r)[0])/2e-6 for e in np.eye(6)*1e-6])
+            err = float(np.max(abs(fd-grad)/(1+abs(grad))))
+            max_fd = max(max_fd, err)
+            assert err < 1e-6, (r, trial, err)
+            p = rng.normal(scale=0.3, size=6)
+            for mode in (0, 1):
+                out, st, _ = run_one(kernel, p, .01, mode, np.array([0, 100], dtype=np.int64), filter_step=-1, r=r)
+                ref = p.copy()
+                for _ in range(100):
+                    _, g = loss_grad(ref, r)
+                    if not mode:
+                        g[4:] = 0
+                    ref -= .01*g
+                err = float(np.max(abs(ref-out[-1])))
+                max_ref = max(max_ref, err)
+                assert st == 0 and err < 1e-12, (r, err)
+        # scaling: (w/r, b, v) on data at +-r has r times the zero set of (w, b, v) on +-1 (margin .8)
+        q = np.array([1., -.2, -1., .2, 1., -1.])
+        assert abs(exact_margin(q*[1/r, 1, 1/r, 1, 1, 1], r)-.8*r) < 1e-12
+        assert exact_margin(np.array([1., 0., -1., 0., 1., -1.]), r) == r
+        from scipy.optimize import brentq
+        for _ in range(300):
+            p = rng.normal(size=6)
+            f = outputs(p, [-r, r])
+            if f[0] < 0 < f[1]:
+                xs = np.linspace(-2*r, 2*r, 4001)
+                fs = outputs(p, xs)
+                roots = list(xs[fs == 0])
+                for i in np.flatnonzero(fs[:-1]*fs[1:] < 0):
+                    roots.append(brentq(lambda x: outputs(p, x), xs[i], xs[i+1]))
+                ref = min(min(abs(-r-z), abs(r-z)) for z in roots)
+                assert abs(exact_margin(p, r)-ref) < .0011*r, (r, p, exact_margin(p, r), ref)
+                checked += 1
+    return dict(radius_finite_difference_max_relative_error=max_fd,
+                radius_compiled_vs_numpy_max_absolute_error=max_ref,
+                radius_independently_checked_random_margins=checked)
 
 
 def paper_init_check():
@@ -263,8 +339,16 @@ def make_checkpoints(steps):
                            [d for d in DECADES if d <= steps]]).astype(np.int64)
 
 
-def experiment_configs(exp):
-    """Return (steps, list of (cohort, seed, lr, train_output, vinit, initial params))."""
+RATE_SEEDS_FILE = ROOT/'configs'/'rate_seeds.json'
+
+
+def rate_seeds():
+    """He seeds of runs B and E, read from configs/rate_seeds.json (see its "source" field for how they were drawn)."""
+    return json.loads(RATE_SEEDS_FILE.read_text(encoding='utf-8'))['he_seeds']
+
+
+def experiment_configs(exp, radii=(.5, 2.), steps_override=None):
+    """Return (steps, list of (cohort, seed, lr, train_output, vinit, initial params, radius))."""
     he_full, box = he_inits(10_000), box_inits(32)
     items = []
     if exp == 'A':
@@ -275,13 +359,7 @@ def experiment_configs(exp):
                     items.append((cohort, s, .05, mode, 'unit', p))
     elif exp == 'B':
         steps = 10**9
-        a = np.load(ROOT/'results_A'/'trajectories.npz')
-        ok = {}
-        for c, s, m, st in zip(a['cohort'], a['seed'], a['train_output'], a['status']):
-            if c == 'he_random' and st == 0:
-                ok.setdefault(int(s), set()).add(int(m))
-        paired = sorted(s for s, m in ok.items() if m == {0, 1})
-        chosen = sorted(np.random.default_rng(2026).choice(paired, size=min(200, len(paired)), replace=False))
+        chosen = rate_seeds()
         for cohort, seeds, starts in (('he_random', chosen, he_full), ('theorem_box', range(32), box)):
             for s in seeds:
                 for mode in (0, 1):
@@ -299,22 +377,36 @@ def experiment_configs(exp):
                 for s, p in enumerate(starts):
                     for mode in (0, 1):
                         items.append((cohort, s, lr, mode, 'unit', p))
+    elif exp == 'E':
+        # Run B's design (same He seeds and box draws, both modes, eta=0.05) with the data at +-r.
+        # The seeds completed at r=1 in run A; at other r some may fail the loss filter. Pairs are formed per r.
+        steps = 10**9
+        chosen = rate_seeds()
+        for r in radii:
+            for cohort, seeds, starts in (('he_random', chosen, he_full), ('theorem_box', range(32), box)):
+                for s in seeds:
+                    for mode in (0, 1):
+                        items.append((cohort, int(s), .05, mode, 'unit', starts[s], float(r)))
     else:
         raise ValueError(exp)
+    if steps_override:
+        steps = int(steps_override)
+    items = [it if len(it) == 7 else (*it, 1.) for it in items]     # runs A-D: data at +-1
     return steps, items
 
 
 # ----------------------------------------------------------------------------- main
-def run_experiment(exp, workers, kernel, compile_cmd, tests):
-    steps, items = experiment_configs(exp)
-    out = ROOT/f'results_{exp}'
+def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), steps=None, out=None):
+    steps, items = experiment_configs(exp, radii, steps)
+    out = Path(out) if out else ROOT/f'results_{exp}'
     out.mkdir(exist_ok=True)
     checkpoints = make_checkpoints(steps)
     initial = np.array([it[5] for it in items])
     lrs = np.array([it[2] for it in items])
     modes = np.array([it[3] for it in items])
+    radii = np.array([it[6] for it in items])
     print(f'[{exp}] {len(items)} runs, {steps:.0e} steps, {len(checkpoints)} checkpoints', flush=True)
-    params, status, stops, train_s = run_all(kernel, initial, lrs, modes, checkpoints, workers, exp)
+    params, status, stops, train_s = run_all(kernel, initial, lrs, modes, radii, checkpoints, workers, exp)
 
     # Loss and exact margin at every checkpoint of completed runs (process pool).
     t0 = time.perf_counter()
@@ -323,13 +415,13 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests):
     done_ids = np.flatnonzero(status == 0)
     chunks = np.array_split(done_ids, max(1, min(len(done_ids), 8*workers)))
     with ProcessPoolExecutor(workers) as ex:
-        for ids, (l, m) in zip(chunks, ex.map(_measure_block, [params[c] for c in chunks])):
+        for ids, (l, m) in zip(chunks, ex.map(_measure_block, [(params[c], radii[c]) for c in chunks])):
             losses[ids], margins[ids] = l, m
     measure_s = time.perf_counter()-t0
-    gaps = 1-margins
+    gaps = radii[:, None]-margins      # largest possible margin is r
 
     cfg = dict(cohort=np.array([it[0] for it in items]), seed=np.array([it[1] for it in items]),
-               lr=lrs, train_output=modes, vinit=np.array([it[4] for it in items]))
+               lr=lrs, train_output=modes, vinit=np.array([it[4] for it in items]), radius=radii)
     np.savez_compressed(out/'trajectories.npz', checkpoints=checkpoints, params=params, losses=losses,
                         margins=margins, gaps=gaps, status=status, stop_steps=stops,
                         initial=initial, **cfg)
@@ -338,25 +430,25 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests):
     idx = {d: int(np.searchsorted(checkpoints, d)) for d in decs}
     with (out/'runs.csv').open('w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'status', 'stop_step',
+        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'radius', 'status', 'stop_step',
                     *[n+'_0' for n in PARAM_NAMES], *[n+'_T' for n in PARAM_NAMES],
                     'loss_T', 'margin_T', *[f'gap_{d:.0e}' for d in decs]])
         for i, it in enumerate(items):
             last = params[i, -1] if status[i] == 0 else np.full(6, np.nan)
-            w.writerow([i, it[0], it[1], it[2], it[3], it[4], int(status[i]), int(stops[i]),
+            w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], int(status[i]), int(stops[i]),
                         *initial[i], *last, losses[i, -1], margins[i, -1],
                         *[gaps[i, idx[d]] for d in decs]])
     with (out/'checkpoints_decades.csv').open('w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'step', 'loss', 'margin', 'gap',
+        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'radius', 'step', 'loss', 'margin', 'gap',
                     *PARAM_NAMES])
         cidx = [j for j, t in enumerate(checkpoints) if t == 0 or t in DECADES]
         for i in done_ids:
             it = items[i]
             for j in cidx:
-                w.writerow([i, it[0], it[1], it[2], it[3], it[4], int(checkpoints[j]), losses[i, j],
+                w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], int(checkpoints[j]), losses[i, j],
                             margins[i, j], gaps[i, j], *params[i, j]])
-    meta = dict(experiment=exp, steps=steps, runs=len(items), completed=int((status == 0).sum()),
+    meta = dict(experiment=exp, steps=steps, radii=sorted(set(radii.tolist())), runs=len(items), completed=int((status == 0).sum()),
                 filter_failed=int((status == 1).sum()), nonfinite=int((status == 2).sum()),
                 train_seconds=train_s, measure_seconds=measure_s, workers=workers,
                 filter=f'loss < {FILTER_LOSS} at step {FILTER_STEP}; failures stopped',
@@ -370,8 +462,12 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('exp', choices=['test', 'A', 'B', 'C', 'D', 'calibrate'])
+    ap.add_argument('exp', choices=['test', 'A', 'B', 'C', 'D', 'E', 'calibrate'])
     ap.add_argument('--workers', type=int, default=os.cpu_count())
+    ap.add_argument('--radii', type=float, nargs='+', default=[.5, 2.],
+                    help='run E: data radii r, data (-r,-1),(r,1). Default: 0.5 2')
+    ap.add_argument('--steps', type=float, default=None, help='override the step budget (e.g. 1e7 for a pilot)')
+    ap.add_argument('--out', default=None, help='output directory. Default: results_<exp>')
     args = ap.parse_args()
     kernel, cmd = build_kernel()
     tests = self_test(kernel)
@@ -387,7 +483,7 @@ def main():
         print(f'single thread: {n/dt:.3e} steps/s', flush=True)
         return
     if args.exp != 'test':
-        run_experiment(args.exp, args.workers, kernel, cmd, tests)
+        run_experiment(args.exp, args.workers, kernel, cmd, tests, args.radii, args.steps, args.out)
 
 
 if __name__ == '__main__':

@@ -1,10 +1,14 @@
 """Figures and summary statistics for runs A-D (reads results_*/trajectories.npz).
 
 Run: python analyze.py   ->  figures/*.png|pdf, summary.json, RESULTS.md
+     python analyze.py --e-dir DIR   reads run E (data radius r) from DIR instead of results_E
+     python analyze.py --tex   additionally -> figures/tikz/*.tex (pgfplots) and figures/figures.tex
 Comparisons between fixed and trainable output weights always use matched pairs:
 the same initialisation, both runs completed (loss < 0.5 at step 10,000).
 """
+import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -78,14 +82,85 @@ def setup():
 
 
 def band(ax, t, q, color, label, ls='-'):
-    ax.plot(t, np.median(q, 0), color=color, label=label, ls=ls)
-    ax.fill_between(t, np.quantile(q, .25, 0), np.quantile(q, .75, 0), color=color, alpha=.15, lw=0)
+    mean, half = np.mean(q, 0), .5*np.std(q, 0)
+    ax.plot(t, mean, color=color, label=label, ls=ls)
+    ax.fill_between(t, mean-half, mean+half, color=color, alpha=.2, lw=0)
+
+
+TEX = False      # set by --tex: also write editable pgfplots/TikZ figures (via matplot2tikz)
+TEX_FIGS = []    # (name, caption) of the figures saved in this run, in order
+_TEXMAP = {'η': r'$\eta$', 'α': r'$\alpha$', '−': r'$-$', '–': '--', '‖': r'$\Vert$', '×': r'$\times$',
+           '·': r'$\cdot$', '≈': r'$\approx$', '~': r'$\sim$', '|': r'$\vert$', '<': r'$<$', '>': r'$>$',
+           **{c: f'$^{{{i}}}$' for i, c in enumerate('⁰¹²³⁴⁵⁶⁷⁸⁹')}}
+
+
+def _texify(s):
+    """Replace the Unicode characters used in labels by LaTeX (plain ASCII output) and escape
+    LaTeX specials outside math."""
+    s = ''.join(_TEXMAP.get(c, c) for c in s)
+    parts = s.split('$')
+    for i in range(0, len(parts), 2):
+        parts[i] = (parts[i].replace('_', r'\_').replace('^', r'\^{}')
+                    .replace('&', r'\&').replace('#', r'\#'))
+    return '$'.join(parts)
+
+
+PREAMBLE_NOTE = ('% Preamble needed: \\usepackage{pgfplots}, \\usepgfplotslibrary{groupplots}, '
+                 '\\pgfplotsset{compat=newest}\n')
+
+
+def save_tikz_figure(fig, path):
+    """matplotlib figure -> pgfplots/TikZ .tex with matplot2tikz (same pipeline as plot_dist_comparison.py)."""
+    from matplotlib.text import Text
+    from matplot2tikz import save as save_tikz
+    from plot_dist_comparison import _clean_tex
+    # matplot2tikz repeats a legend entry for every axes that holds a same-labelled line, and loses the
+    # labels of error-bar containers. Keep labels only where the legend is, and put them on the data lines.
+    for ax in fig.axes:
+        if ax.get_legend() is None:
+            for artist in [*ax.lines, *ax.containers, *ax.collections]:
+                artist.set_label('_nolegend_')
+        else:
+            for h, label in zip(*ax.get_legend_handles_labels()):
+                if hasattr(h, 'lines'):
+                    h.lines[0].set_label(label)
+    for t in fig.findobj(Text):          # after PNG/PDF are written, so mutating the figure is safe
+        t.set_text(_texify(t.get_text()))
+    save_tikz(str(path), figure=fig, encoding='utf-8')
+    text = Path(path).read_text(encoding='utf-8')     # tick labels are not Text objects until drawn
+    text = ''.join(_TEXMAP[c] if ord(c) > 127 and c in _TEXMAP else c for c in text)
+    text = re.sub(r'^\\label\{(.*)\}$', lambda m: '\\label{' +re.sub(r'[^A-Za-z0-9]', '', m.group(1)) + '}',
+                  text, flags=re.M)          # label names must not contain TeX specials
+    Path(path).write_text(PREAMBLE_NOTE + text, encoding='utf-8')
+    _clean_tex(str(path))
 
 
 def save(fig, name):
     FIG.mkdir(exist_ok=True)
     fig.savefig(FIG/f'{name}.png', bbox_inches='tight')
     fig.savefig(FIG/f'{name}.pdf', bbox_inches='tight')
+    if TEX:
+        (FIG/'tikz').mkdir(exist_ok=True)
+        caption = ' '.join(t.get_text() for t in fig.texts)
+        save_tikz_figure(fig, FIG/'tikz'/f'{name}.tex')
+        TEX_FIGS.append((name, _texify(caption)))
+
+
+def write_tex():
+    """figures/figures.tex: standalone document that \\input's every figures/tikz/*.tex."""
+    if not TEX_FIGS:
+        print('no figures produced (no results_*/ found?); skipping figures.tex')
+        return
+    body = '\n'.join(
+        '\\begin{figure}[htbp]\n\\centering\n'
+        f'\\resizebox{{\\linewidth}}{{!}}{{\\input{{tikz/{n}.tex}}}}\n'
+        f'\\caption{{{cap or n.replace("_", " ")}}}\\label{{fig:{n}}}\n\\end{{figure}}\n' for n, cap in TEX_FIGS)
+    (FIG/'figures.tex').write_text(
+        '% Compile with: pdflatex figures.tex  (run from this directory)\n'
+        '\\documentclass{article}\n\\usepackage[margin=1.5cm]{geometry}\n\\usepackage{graphicx}\n'
+        '\\usepackage{pgfplots}\n\\usepgfplotslibrary{groupplots}\n\\pgfplotsset{compat=newest}\n'
+        '\\begin{document}\n' + body + '\\end{document}\n', encoding='utf-8')
+    print(f'wrote {FIG/"figures.tex"} ({len(TEX_FIGS)} figures in {FIG/"tikz"})')
 
 
 # ----------------------------------------------------------------------------- A
@@ -138,18 +213,15 @@ def analyze_A(d, plt):
 
     t = d['checkpoints']
     mask = t >= 10
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-    for ax, cohort in zip(axes, ('he_random', 'theorem_box')):
-        f, tr = pairs(d, cohort)
-        for m, ids in ((0, f), (1, tr)):
-            band(ax, t[mask], d['gaps'][ids][:, mask], MODE_COLOR[m], MODE_NAME[m])
-        ax.set_xscale('log'); ax.set_yscale('log')
-        ax.set_title(f'{COHORT_NAME[cohort]} ({len(f):,} matched pairs)', fontsize=10, color=INK)
-        ax.set_xlabel('GD updates')
-    axes[0].set_ylabel('Margin gap  1 − margin')
-    axes[0].legend(loc='lower left', fontsize=9)
-    fig.text(.5, -.04, 'Median and interquartile band, η = 0.05. Pairs share the initialisation; '
-             'both runs reach loss < 0.5 by step 10,000.', ha='center', fontsize=8.5, color=MUTED)
+    fig, ax = plt.subplots(figsize=(5.5, 3.8))       # He initialisation only
+    f, tr = pairs(d, 'he_random')
+    for m, ids in ((0, f), (1, tr)):
+        band(ax, t[mask], d['margins'][ids][:, mask], MODE_COLOR[m], MODE_NAME[m])
+    ax.set_xscale('log')
+    ax.set_title(f"{COHORT_NAME['he_random']} ({len(f):,} matched pairs)", fontsize=10, color=INK)
+    ax.set_xlabel('GD updates')
+    ax.set_ylabel('Min boundary distance')
+    ax.legend(loc='lower right', fontsize=9)
     fig.tight_layout()
     save(fig, 'A_gap_fixed_vs_trainable')
     plt.close(fig)
@@ -157,18 +229,19 @@ def analyze_A(d, plt):
     fig, axes = plt.subplots(1, 2, figsize=(9, 4.2))
     for ax, cohort in zip(axes, ('he_random', 'theorem_box')):
         f, tr = pairs(d, cohort)
-        x, y = d['gaps'][f, -1], d['gaps'][tr, -1]
+        x, y = d['margins'][f, -1], d['margins'][tr, -1]
         ax.scatter(x, y, s=10, color=ORANGE, alpha=.45, lw=0)
-        lo, hi = min(x.min(), y.min())*.8, max(x.max(), y.max())*1.25
+        pad = .05*(max(x.max(), y.max())-min(x.min(), y.min()))
+        lo, hi = min(x.min(), y.min())-pad, max(x.max(), y.max())+pad
         ax.plot([lo, hi], [lo, hi], color=MUTED, lw=1, ls='--')
-        ax.set_xscale('log'); ax.set_yscale('log'); ax.set_xlim(lo, hi); ax.set_ylim(lo, hi)
+        ax.set_xlim(lo, hi); ax.set_ylim(lo, hi)
         ax.set_aspect('equal')
-        ax.text(hi/2.2, hi/2.2/1.9, 'equal gap', fontsize=8, color=MUTED, ha='center', va='center',
-                rotation=45)
-        ax.set_xlabel('Gap, fixed output weights')
-        ax.set_title(f'{COHORT_NAME[cohort].split()[0]}: trainable gap larger in {np.mean(y > x):.0%} of {len(x):,} pairs',
+        ax.text(lo+.8*(hi-lo), lo+.74*(hi-lo), 'equal distance', fontsize=8, color=MUTED,
+                ha='center', va='center', rotation=45)
+        ax.set_xlabel('Min boundary distance, fixed output weights')
+        ax.set_title(f'{COHORT_NAME[cohort].split()[0]}: trainable smaller in {np.mean(y < x):.0%} of {len(x):,} pairs',
                      fontsize=10, color=INK)
-    axes[0].set_ylabel('Gap, trainable output weights')
+    axes[0].set_ylabel('Min boundary distance, trainable output weights')
     fig.text(.5, -.02, 'Each point is one initialisation after 10⁷ GD updates (η = 0.05).',
              ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
@@ -212,20 +285,19 @@ def analyze_B(d, plt):
         f, tr = pairs(d, cohort)
         for m, ids in ((0, f), (1, tr)):
             g = d['gaps'][ids][:, mask]
-            band(axes[r, 0], t[mask], g, MODE_COLOR[m], MODE_NAME[m])
+            band(axes[r, 0], t[mask], d['margins'][ids][:, mask], MODE_COLOR[m], MODE_NAME[m])
             band(axes[r, 1], t[mask], g*np.log(t[mask]), MODE_COLOR[m], MODE_NAME[m])
-        axes[r, 0].set_yscale('log')
-        axes[r, 0].set_ylabel(f'{COHORT_NAME[cohort]}\nGap  1 − margin')
+        axes[r, 0].set_ylabel('Min boundary distance')
         axes[r, 1].set_ylabel('Gap × ln t')
         for ax in axes[r]:
             ax.set_xscale('log')
             ax.axvspan(10**5, 10**9, color='#f2f1ec', zorder=-1, lw=0)
-        axes[r, 0].set_title(f'{len(f)} matched pairs', fontsize=10, color=INK)
+        axes[r, 0].set_title(f'{COHORT_NAME[cohort]} ({len(f)} matched pairs)', fontsize=10, color=INK)
         axes[r, 1].set_title('Flat = rate 1/ln t', fontsize=10, color=INK)
     for ax in axes[1]:
         ax.set_xlabel('GD updates')
     axes[0, 0].legend(loc='lower left', fontsize=9)
-    fig.text(.5, -.01, 'Median and interquartile band, η = 0.05, 10⁹ updates. '
+    fig.text(.5, -.01, 'Mean ± ½ std, η = 0.05, 10⁹ updates. '
              'Shaded window 10⁵–10⁹: rate fit gap ≈ C/(ln t)^α.', ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
     save(fig, 'B_rate_gap_times_lnt')
@@ -266,18 +338,16 @@ def analyze_C(d, dA, plt):
         n = 2000 if cohort == 'he_random' else 32
         fA = select(dA, cohort, 0)
         fA = fA[dA['seed'][fA] < n]
-        curves = [(np.median(dA['gaps'][fA][:, mask], 0), 'Fixed output weights', BLUE, '-')]
+        band(ax, t[mask], dA['margins'][fA][:, mask], BLUE, 'Fixed output weights')
         for v, label, color, ls in VARIANTS:
             ids = select(d, cohort, 1, vinit=v)
-            curves.append((np.median(d['gaps'][ids][:, mask], 0), f'Trainable, {label}', color, ls))
-        for y, label, color, ls in curves:
-            ax.plot(t[mask], y, color=color, ls=ls, label=label)
-        ax.set_xscale('log'); ax.set_yscale('log')
+            band(ax, t[mask], d['margins'][ids][:, mask], color, f'Trainable, {label}', ls)
+        ax.set_xscale('log')
         ax.set_xlabel('GD updates')
         ax.set_title(COHORT_NAME[cohort], fontsize=10, color=INK)
-    axes[0].set_ylabel('Median gap  1 − margin')
+    axes[0].set_ylabel('Min boundary distance')
     axes[1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
-    fig.text(.45, -.03, 'Medians over completed runs of each variant (He: first 2,000 initialisations; box: 32). η = 0.05.',
+    fig.text(.45, -.03, 'Mean ± ½ std over completed runs of each variant (He: first 2,000 initialisations; box: 32). η = 0.05.',
              ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
     save(fig, 'C_output_weight_initialisation')
@@ -309,16 +379,15 @@ def analyze_D(d, dA, plt):
         for k, (m, key) in enumerate(((0, 'fixed_gap_1e7'), (1, 'trainable_gap_1e7'))):
             xs = np.arange(3)+(k-.5)*.18
             s = [out[cohort][str(lr)][key] for lr in lrs]
-            med = np.array([q['median'] for q in s])
-            err = np.array([[q['median']-q['q25'] for q in s], [q['q75']-q['median'] for q in s]])
-            ax.errorbar(xs, med, yerr=err, fmt='o', ms=6, color=MODE_COLOR[m], capsize=0, lw=1.5,
-                        label=MODE_NAME[m])
+            med = np.array([1-q['median'] for q in s])          # margin = 1 - gap, so the IQR flips
+            lo_, hi_ = np.array([1-q['q75'] for q in s]), np.array([1-q['q25'] for q in s])
+            ax.vlines(xs, lo_, hi_, color=MODE_COLOR[m], lw=1.5)   # IQR bars
+            ax.plot(xs, med, 'o', ms=6, color=MODE_COLOR[m], label=MODE_NAME[m])
         ax.set_xticks(range(3), [f'η = {lr:g}' for lr in lrs])
-        ax.set_yscale('log')
         ax.grid(axis='x', visible=False)
         pr = out[cohort]['0.05']['pairs']
         ax.set_title(f'{COHORT_NAME[cohort]} (≈{pr:,} pairs per η)', fontsize=10, color=INK)
-    axes[0].set_ylabel('Gap after 10⁷ updates')
+    axes[0].set_ylabel('Min boundary distance after 10⁷ updates')
     axes[1].legend(loc='center right', fontsize=8.5)
     fig.text(.5, -.03, 'Median with interquartile range over matched pairs.', ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
@@ -327,7 +396,77 @@ def analyze_D(d, dA, plt):
     return out
 
 
+# ----------------------------------------------------------------------------- E
+def _radius_subset(d, r):
+    return {k: (v[d['radius'] == r] if k != 'checkpoints' else v) for k, v in d.items()}
+
+
+def analyze_E(d, dB, plt):
+    """Rate vs data radius r (data (-r,-1),(r,1)). Gaps are divided by r, the largest possible margin.
+    r = 1 is taken from run B when results_E has no r = 1 runs and the checkpoints match (same seeds, settings)."""
+    if dB is not None and not np.any(d['radius'] == 1) and np.array_equal(dB['checkpoints'], d['checkpoints']):
+        dB = {**dB, 'radius': np.ones(len(dB['seed']))}
+        d = {k: d[k] if k == 'checkpoints' else np.concatenate([d[k], dB[k]]) for k in d}
+    t = d['checkpoints']
+    radii = sorted(set(d['radius'].tolist()))
+    T = int(t[-1])
+    win = (t >= 10**5) & (t <= T)
+    out = dict(steps=T, fit_window=f'1e5-{T:.0e}', radii=radii)
+    for cohort in ('he_random', 'theorem_box'):
+        row = {}
+        for r in radii:
+            dr = _radius_subset(d, r)
+            f, tr = pairs(dr, cohort)
+            cell = dict(pairs=len(f), attempted=int(np.sum((dr['cohort'] == cohort) & (dr['train_output'] == 0))))
+            for name, ids in (('fixed', f), ('trainable', tr)):
+                g = dr['gaps'][ids][:, win]/r
+                ok = np.all(g > 0, 1)
+                y = np.log(g[ok])
+                beta = -np.polyfit(np.log(t[win]), y.T, 1)[0]            # gap ~ t^-beta
+                alpha = -np.polyfit(np.log(np.log(t[win])), y.T, 1)[0]   # gap ~ (ln t)^-alpha
+                cell[name] = dict(n_fit=int(ok.sum()), beta=stats(beta), alpha=stats(alpha),
+                                  frac_beta_above_half=float(np.mean(beta > .5)),
+                                  gap_over_r_by_decade={str(s): float(np.median(dr['gaps'][ids, col(dr, s)]/r))
+                                                        for s in (10**k for k in range(3, 10)) if s <= T})
+            row[f'{r:g}'] = cell
+        out[cohort] = row
+
+    cmap = plt.get_cmap('viridis')
+    colors = {r: cmap(.9*i/max(1, len(radii)-1)) for i, r in enumerate(radii)}
+    mask = t >= 10
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True)
+    for i, cohort in enumerate(('he_random', 'theorem_box')):
+        for r in radii:
+            dr = _radius_subset(d, r)
+            for j, ids in enumerate(pairs(dr, cohort)):
+                if len(ids):
+                    g = dr['gaps'][ids][:, mask]/r
+                    axes[i, j].plot(t[mask], np.median(g, 0), color=colors[r], lw=2.2 if r == 1 else 1.4,
+                                    ls='--' if r == 1 else '-', label=f'r = {r:g}')
+        for j in range(2):
+            ax = axes[i, j]
+            ax.set_xscale('log'); ax.set_yscale('log')
+            ax.set_title(f'{COHORT_NAME[cohort]}, {MODE_NAME[j].lower()}', fontsize=10, color=INK)
+        axes[i, 0].set_ylabel('Gap / r (median)')
+    for ax in axes[1]:
+        ax.set_xlabel('GD updates')
+    axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
+    fig.text(.45, -.01, 'Data (−r, −1), (r, 1); gap = r − min boundary distance. Median over matched pairs, η = 0.05. '
+             'Straight line = power law in t; nearly flat = 1/(ln t)^α.', ha='center', fontsize=8.5, color=MUTED)
+    fig.tight_layout()
+    save(fig, 'E_rate_vs_radius')
+    plt.close(fig)
+    return out
+
+
 def main():
+    global TEX
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--tex', action='store_true',
+                    help='also write editable pgfplots/TikZ figures to figures/tikz/ and figures/figures.tex')
+    ap.add_argument('--e-dir', default=None, help='directory of run E results. Default: results_E')
+    args = ap.parse_args()
+    TEX = args.tex
     plt = setup()
     summary = {}
     dA = load('A')
@@ -339,13 +478,18 @@ def main():
                 continue
             summary[{'B': 'B_rate', 'C': 'C_output_init', 'D': 'D_learning_rate'}[exp]] = (
                 fn(d, plt) if exp == 'B' else fn(d, dA, plt))
-    for exp in 'ABCD':
-        m = ROOT/f'results_{exp}'/'meta.json'
+    e_dir = Path(args.e_dir) if args.e_dir else ROOT/'results_E'
+    if (e_dir/'trajectories.npz').exists():
+        summary['E_radius'] = analyze_E(dict(np.load(e_dir/'trajectories.npz')), load('B'), plt)
+    for exp in 'ABCDE':
+        m = (e_dir if exp == 'E' else ROOT/f'results_{exp}')/'meta.json'
         if m.exists():
             meta = json.loads(m.read_text())
             summary.setdefault('run_info', {})[exp] = {k: meta[k] for k in (
                 'runs', 'completed', 'filter_failed', 'nonfinite', 'steps', 'train_seconds',
                 'measure_seconds', 'workers')}
+    if TEX:
+        write_tex()
     (ROOT/'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=1)[:6000])
 
