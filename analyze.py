@@ -1,7 +1,7 @@
 """Figures and summary statistics for runs A-D (reads results_*/trajectories.npz).
 
 Run: python analyze.py   ->  figures/*.png|pdf, summary.json, RESULTS.md
-     python analyze.py --e-dir DIR   reads run E (data radius r) from DIR instead of results_E
+     python analyze.py --e-dir DIR [DIR ...]   run E (data radius r) folders to merge. Default: every results_E*/
      python analyze.py --tex   additionally -> figures/tikz/*.tex (pgfplots) and figures/figures.tex
 Comparisons between fixed and trainable output weights always use matched pairs:
 the same initialisation, both runs completed (loss < 0.5 at step 10,000).
@@ -401,6 +401,15 @@ def _radius_subset(d, r):
     return {k: (v[d['radius'] == r] if k != 'checkpoints' else v) for k, v in d.items()}
 
 
+def load_merged(dirs):
+    """Concatenate the runs of several run E folders. They must share the checkpoint grid (same step budget)."""
+    parts = [dict(np.load(x/'trajectories.npz')) for x in dirs]
+    for p in parts[1:]:
+        if not np.array_equal(p['checkpoints'], parts[0]['checkpoints']):
+            raise ValueError('run E folders have different step budgets; pass them separately with --e-dir')
+    return {k: parts[0][k] if k == 'checkpoints' else np.concatenate([p[k] for p in parts]) for k in parts[0]}
+
+
 def analyze_E(d, dB, plt):
     """Rate vs data radius r (data (-r,-1),(r,1)). Gaps are divided by r, the largest possible margin.
     r = 1 is taken from run B when results_E has no r = 1 runs and the checkpoints match (same seeds, settings)."""
@@ -456,6 +465,62 @@ def analyze_E(d, dB, plt):
     fig.tight_layout()
     save(fig, 'E_rate_vs_radius')
     plt.close(fig)
+    if .5 in radii:
+        out['r0.5_local_slope'] = plot_E_vs_1_over_t(_radius_subset(d, .5), .5, plt)
+    return out
+
+
+def plot_E_vs_1_over_t(d, r, plt, half_window=5):
+    """Gap / r at one radius against a 1/t reference line, and the local slope -d ln(gap)/d ln t.
+    A local slope above 1 means the gap shrinks faster than 1/t."""
+    t = d['checkpoints']
+    lt = np.log(t[1:])
+    mask = t >= 10
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True)
+    out = {}
+    for i, cohort in enumerate(('he_random', 'theorem_box')):
+        ax, bx = axes[i]
+        f, tr = pairs(d, cohort)
+        for m, ids in ((0, f), (1, tr)):
+            g = d['gaps'][ids]/r
+            med = np.median(g, 0)
+            ax.plot(t[mask], med[mask], color=MODE_COLOR[m], label=MODE_NAME[m])
+            # local slope per run over +-half_window checkpoints (about a quarter decade each side), then median
+            lg = np.log(np.where(g > 0, g, np.nan))[:, 1:]
+            k = half_window
+            slope = -(lg[:, 2*k:]-lg[:, :-2*k])/(lt[2*k:]-lt[:-2*k])
+            ts = t[1:][k:-k]
+            sm = np.nanmedian(slope, 0)
+            keep = ts >= 10
+            bx.plot(ts[keep], sm[keep], color=MODE_COLOR[m], label=MODE_NAME[m])
+            late = ts >= 10**8
+            out[f'{cohort}_{["fixed", "trainable"][m]}'] = dict(
+                median_local_slope_1e8_1e9=float(np.nanmedian(slope[:, late])),
+                frac_runs_slope_above_1_1e8_1e9=float(np.mean(np.nanmedian(slope[:, late], 1) > 1)))
+        # 1/t through the fixed-weight median at t = 1e6
+        j = col(d, 10**6)
+        anchor = np.median(d['gaps'][f, j]/r)
+        ref = anchor*1e6/t[mask]
+        ax.plot(t[mask], ref, color=INK, ls='--', lw=1.2, label='1/t (through fixed at t = 10⁶)')
+        lo = min(np.median(d['gaps'][f]/r, 0)[mask].min(), np.median(d['gaps'][tr]/r, 0)[mask].min())
+        ax.set_ylim(lo/3, 1)
+        ax.set_xscale('log'); ax.set_yscale('log')
+        ax.set_ylabel('Gap / r (median)')
+        ax.set_title(f'{COHORT_NAME[cohort]} ({len(f)} pairs), r = {r:g}', fontsize=10, color=INK)
+        bx.axhline(1, color=INK, ls='--', lw=1.2, label='slope 1 = rate 1/t')
+        bx.set_xscale('log')
+        bx.set_ylim(-.2, 1.6)
+        bx.set_ylabel('Local slope −d ln(gap)/d ln t')
+        bx.set_title('Above the dashed line = faster than 1/t', fontsize=10, color=INK)
+    for ax in axes[1]:
+        ax.set_xlabel('GD updates')
+    axes[0, 0].legend(loc='lower left', fontsize=8.5)
+    axes[0, 1].legend(loc='upper left', fontsize=8.5)
+    fig.text(.5, -.01, f'Data (−{r:g}, −1), ({r:g}, 1), η = 0.05. Left: median over matched pairs. '
+             'Right: median over runs of the slope fitted across half a decade.', ha='center', fontsize=8.5, color=MUTED)
+    fig.tight_layout()
+    save(fig, f'E_r{r:g}_vs_1_over_t'.replace('.', 'p'))
+    plt.close(fig)
     return out
 
 
@@ -464,7 +529,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--tex', action='store_true',
                     help='also write editable pgfplots/TikZ figures to figures/tikz/ and figures/figures.tex')
-    ap.add_argument('--e-dir', default=None, help='directory of run E results. Default: results_E')
+    ap.add_argument('--e-dir', nargs='+', default=None,
+                    help='run E result folders to merge (same step budget). Default: every results_E*/ folder')
     args = ap.parse_args()
     TEX = args.tex
     plt = setup()
@@ -478,15 +544,18 @@ def main():
                 continue
             summary[{'B': 'B_rate', 'C': 'C_output_init', 'D': 'D_learning_rate'}[exp]] = (
                 fn(d, plt) if exp == 'B' else fn(d, dA, plt))
-    e_dir = Path(args.e_dir) if args.e_dir else ROOT/'results_E'
-    if (e_dir/'trajectories.npz').exists():
-        summary['E_radius'] = analyze_E(dict(np.load(e_dir/'trajectories.npz')), load('B'), plt)
-    for exp in 'ABCDE':
-        m = (e_dir if exp == 'E' else ROOT/f'results_{exp}')/'meta.json'
+    e_dirs = [Path(x) for x in args.e_dir] if args.e_dir else sorted(ROOT.glob('results_E*'))
+    e_dirs = [x for x in e_dirs if (x/'trajectories.npz').exists()]
+    if e_dirs:
+        summary['E_radius'] = analyze_E(load_merged(e_dirs), load('B'), plt)
+        summary['E_radius']['folders'] = [x.name for x in e_dirs]
+    metas = {exp: ROOT/f'results_{exp}'/'meta.json' for exp in 'ABCD'}
+    metas.update({x.name: x/'meta.json' for x in e_dirs})
+    for exp, m in metas.items():
         if m.exists():
             meta = json.loads(m.read_text())
-            summary.setdefault('run_info', {})[exp] = {k: meta[k] for k in (
-                'runs', 'completed', 'filter_failed', 'nonfinite', 'steps', 'train_seconds',
+            summary.setdefault('run_info', {})[exp] = {k: meta.get(k) for k in (
+                'runs', 'completed', 'filter_failed', 'nonfinite', 'steps', 'radii', 'train_seconds',
                 'measure_seconds', 'workers')}
     if TEX:
         write_tex()

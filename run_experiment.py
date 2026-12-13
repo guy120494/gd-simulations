@@ -7,6 +7,7 @@ Usage (from this directory):
     python run_experiment.py C             # output-weight initialisation variants
     python run_experiment.py D             # learning-rate sensitivity
     python run_experiment.py E             # rate run of B with data (-r,-1),(r,1), r in --radii
+    python run_experiment.py E --optimizer adam   # the same with Adam (beta1=0.9, beta2=0.999, eps=1e-8)
     python analyze.py                      # figures + summary from results_*/
 
 Model, data, loss, optimiser and margin are identical to the pilot
@@ -36,6 +37,8 @@ PAPER_RUNS_ZIP = ROOT.parent/'gd 0.05.zip'   # paper's GD eta=0.05 run (1,000 He
 FILTER_STEP, FILTER_LOSS = 10_000, 0.5
 DECADES = [10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000]
 PARAM_NAMES = ['w1', 'b1', 'w2', 'b2', 'v1', 'v2']
+OPTIMIZERS = {'gd': 0, 'adam': 1}
+ADAM = dict(beta1=.9, beta2=.999, eps=1e-8)     # same as wide_network_experiments/core.py (paper's Adam runs)
 
 
 # ----------------------------------------------------------------------------- model
@@ -137,32 +140,37 @@ def build_kernel():
         cmd = [str(bat)]
         subprocess.run(cmd, check=True, cwd=build)
     else:
-        lib = build/('train_kernel.dll' if platform.system() == 'Windows' else 'train_kernel.so')
+        # One library per process, so jobs that start together (e.g. on a cluster) never overwrite each other's.
+        lib = build/(f'train_kernel-{os.getpid()}.dll' if platform.system() == 'Windows' else f'train_kernel-{os.getpid()}.so')
         cxx = os.environ.get('CXX', 'c++')
         cmd = [cxx, '-O3', '-std=c++17', '-shared', '-fPIC', src, '-o', str(lib)]
         subprocess.run(cmd, check=True)
     kernel = ctypes.CDLL(str(lib)).train_batch
+    if platform.system() != 'Windows' and 'train_kernel-' in lib.name:
+        lib.unlink()          # the loaded library stays mapped; nothing is left behind in build/
     dptr = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
     iptr = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
     lptr = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')
-    kernel.argtypes = [dptr, dptr, dptr, iptr, ctypes.c_int, lptr, ctypes.c_int,
-                       ctypes.c_int64, ctypes.c_double, ctypes.c_int, dptr, iptr, lptr]
+    kernel.argtypes = [dptr, dptr, dptr, iptr, iptr, ctypes.c_int, lptr, ctypes.c_int,
+                       ctypes.c_int64, ctypes.c_double, ctypes.c_int,
+                       ctypes.c_double, ctypes.c_double, ctypes.c_double, dptr, iptr, lptr]
     kernel.restype = None
     return kernel, cmd
 
 
-def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP, r=1.):
+def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP, r=1., opt='gd'):
     k = len(checkpoints)
     snaps = np.full((1, k, 6), np.nan)
     status = np.zeros(1, dtype=np.int32)
     stop = np.zeros(1, dtype=np.int64)
     kernel(np.ascontiguousarray([p], dtype=np.float64), np.array([lr], dtype=np.float64),
-           np.array([r], dtype=np.float64), np.array([mode], dtype=np.int32), 1, checkpoints, k, filter_step, FILTER_LOSS, 1,
-           snaps, status, stop)
+           np.array([r], dtype=np.float64), np.array([mode], dtype=np.int32),
+           np.array([OPTIMIZERS[opt]], dtype=np.int32), 1, checkpoints, k, filter_step, FILTER_LOSS, 1,
+           ADAM['beta1'], ADAM['beta2'], ADAM['eps'], snaps, status, stop)
     return snaps[0], int(status[0]), int(stop[0])
 
 
-def run_all(kernel, initial, lrs, modes, radii, checkpoints, workers, label):
+def run_all(kernel, initial, lrs, modes, radii, opts, checkpoints, workers, label):
     n, k = len(initial), len(checkpoints)
     checkpoints = np.ascontiguousarray(checkpoints, dtype=np.int64)
     params = np.full((n, k, 6), np.nan)
@@ -171,7 +179,7 @@ def run_all(kernel, initial, lrs, modes, radii, checkpoints, workers, label):
     t0 = time.perf_counter()
     done = 0
     with ThreadPoolExecutor(workers) as ex:
-        futures = {ex.submit(run_one, kernel, initial[i], lrs[i], modes[i], checkpoints, FILTER_STEP, radii[i]): i
+        futures = {ex.submit(run_one, kernel, initial[i], lrs[i], modes[i], checkpoints, FILTER_STEP, radii[i], opts[i]): i
                    for i in range(n)}
         for fut in as_completed(futures):
             i = futures[fut]
@@ -230,6 +238,7 @@ def self_test(kernel):
                  compiled_vs_numpy_max_absolute_error=max_ref,
                  independently_checked_random_margins=checked)
     tests.update(radius_test(kernel))
+    tests.update(adam_test(kernel))
     tests.update(paper_init_check())
     return tests
 
@@ -279,6 +288,39 @@ def radius_test(kernel, radii=(.5, 2.)):
     return dict(radius_finite_difference_max_relative_error=max_fd,
                 radius_compiled_vs_numpy_max_absolute_error=max_ref,
                 radius_independently_checked_random_margins=checked)
+
+
+def adam_numpy(p, lr, mode, steps, r):
+    """Reference Adam in numpy (same update as wide_network_experiments/core.py)."""
+    p = p.copy()
+    m, s = np.zeros(6), np.zeros(6)
+    n = 6 if mode else 4
+    for t in range(1, steps+1):
+        _, g = loss_grad(p, r)
+        m = ADAM['beta1']*m+(1-ADAM['beta1'])*g
+        s = ADAM['beta2']*s+(1-ADAM['beta2'])*g*g
+        upd = lr*(m/(1-ADAM['beta1']**t))/(np.sqrt(s/(1-ADAM['beta2']**t))+ADAM['eps'])
+        p[:n] -= upd[:n]
+    return p
+
+
+def adam_test(kernel):
+    """Compiled Adam against the numpy reference, 200 steps, several radii, both modes."""
+    rng = np.random.default_rng(24680)
+    max_err = 0.
+    for r in (.5, 1., 2.):
+        for trial in range(5):
+            p = rng.normal(scale=.5, size=6)
+            for mode in (0, 1):
+                out, st, _ = run_one(kernel, p, .05, mode, np.array([0, 200], dtype=np.int64),
+                                     filter_step=-1, r=r, opt='adam')
+                ref = adam_numpy(p, .05, mode, 200, r)
+                err = float(np.max(abs(ref-out[-1])/(1+abs(ref))))
+                max_err = max(max_err, err)
+                assert st == 0 and err < 1e-10, (r, trial, mode, err)
+                if not mode:
+                    assert np.array_equal(out[-1, 4:], p[4:])
+    return dict(adam_compiled_vs_numpy_max_relative_error=max_err)
 
 
 def paper_init_check():
@@ -347,8 +389,9 @@ def rate_seeds():
     return json.loads(RATE_SEEDS_FILE.read_text(encoding='utf-8'))['he_seeds']
 
 
-def experiment_configs(exp, radii=(.5, 2.), steps_override=None):
-    """Return (steps, list of (cohort, seed, lr, train_output, vinit, initial params, radius))."""
+def experiment_configs(exp, radii=(.5, 2.), steps_override=None, optimizer='gd'):
+    """Return (steps, list of (cohort, seed, lr, train_output, vinit, initial params, radius, optimizer)).
+    The optimizer applies to run E only; runs A-D are gradient descent."""
     he_full, box = he_inits(10_000), box_inits(32)
     items = []
     if exp == 'A':
@@ -386,18 +429,18 @@ def experiment_configs(exp, radii=(.5, 2.), steps_override=None):
             for cohort, seeds, starts in (('he_random', chosen, he_full), ('theorem_box', range(32), box)):
                 for s in seeds:
                     for mode in (0, 1):
-                        items.append((cohort, int(s), .05, mode, 'unit', starts[s], float(r)))
+                        items.append((cohort, int(s), .05, mode, 'unit', starts[s], float(r), optimizer))
     else:
         raise ValueError(exp)
     if steps_override:
         steps = int(steps_override)
-    items = [it if len(it) == 7 else (*it, 1.) for it in items]     # runs A-D: data at +-1
+    items = [it if len(it) == 8 else (*it, 1., 'gd') for it in items]     # runs A-D: data at +-1, GD
     return steps, items
 
 
 # ----------------------------------------------------------------------------- main
-def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), steps=None, out=None):
-    steps, items = experiment_configs(exp, radii, steps)
+def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), steps=None, out=None, optimizer='gd'):
+    steps, items = experiment_configs(exp, radii, steps, optimizer)
     out = Path(out) if out else ROOT/f'results_{exp}'
     out.mkdir(exist_ok=True)
     checkpoints = make_checkpoints(steps)
@@ -405,8 +448,9 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), ste
     lrs = np.array([it[2] for it in items])
     modes = np.array([it[3] for it in items])
     radii = np.array([it[6] for it in items])
+    opts = np.array([it[7] for it in items])
     print(f'[{exp}] {len(items)} runs, {steps:.0e} steps, {len(checkpoints)} checkpoints', flush=True)
-    params, status, stops, train_s = run_all(kernel, initial, lrs, modes, radii, checkpoints, workers, exp)
+    params, status, stops, train_s = run_all(kernel, initial, lrs, modes, radii, opts, checkpoints, workers, exp)
 
     # Loss and exact margin at every checkpoint of completed runs (process pool).
     t0 = time.perf_counter()
@@ -421,7 +465,8 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), ste
     gaps = radii[:, None]-margins      # largest possible margin is r
 
     cfg = dict(cohort=np.array([it[0] for it in items]), seed=np.array([it[1] for it in items]),
-               lr=lrs, train_output=modes, vinit=np.array([it[4] for it in items]), radius=radii)
+               lr=lrs, train_output=modes, vinit=np.array([it[4] for it in items]), radius=radii,
+               optimizer=opts)
     np.savez_compressed(out/'trajectories.npz', checkpoints=checkpoints, params=params, losses=losses,
                         margins=margins, gaps=gaps, status=status, stop_steps=stops,
                         initial=initial, **cfg)
@@ -430,25 +475,27 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), ste
     idx = {d: int(np.searchsorted(checkpoints, d)) for d in decs}
     with (out/'runs.csv').open('w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'radius', 'status', 'stop_step',
+        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'radius', 'optimizer', 'status', 'stop_step',
                     *[n+'_0' for n in PARAM_NAMES], *[n+'_T' for n in PARAM_NAMES],
                     'loss_T', 'margin_T', *[f'gap_{d:.0e}' for d in decs]])
         for i, it in enumerate(items):
             last = params[i, -1] if status[i] == 0 else np.full(6, np.nan)
-            w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], int(status[i]), int(stops[i]),
+            w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], it[7], int(status[i]), int(stops[i]),
                         *initial[i], *last, losses[i, -1], margins[i, -1],
                         *[gaps[i, idx[d]] for d in decs]])
     with (out/'checkpoints_decades.csv').open('w', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'radius', 'step', 'loss', 'margin', 'gap',
+        w.writerow(['run', 'cohort', 'seed', 'lr', 'train_output', 'vinit', 'radius', 'optimizer', 'step', 'loss',
+                    'margin', 'gap',
                     *PARAM_NAMES])
         cidx = [j for j, t in enumerate(checkpoints) if t == 0 or t in DECADES]
         for i in done_ids:
             it = items[i]
             for j in cidx:
-                w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], int(checkpoints[j]), losses[i, j],
+                w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], it[7], int(checkpoints[j]), losses[i, j],
                             margins[i, j], gaps[i, j], *params[i, j]])
-    meta = dict(experiment=exp, steps=steps, radii=sorted(set(radii.tolist())), runs=len(items), completed=int((status == 0).sum()),
+    meta = dict(experiment=exp, steps=steps, radii=sorted(set(radii.tolist())), optimizer=sorted(set(opts.tolist())),
+                adam=ADAM if 'adam' in opts else None, runs=len(items), completed=int((status == 0).sum()),
                 filter_failed=int((status == 1).sum()), nonfinite=int((status == 2).sum()),
                 train_seconds=train_s, measure_seconds=measure_s, workers=workers,
                 filter=f'loss < {FILTER_LOSS} at step {FILTER_STEP}; failures stopped',
@@ -466,6 +513,8 @@ def main():
     ap.add_argument('--workers', type=int, default=os.cpu_count())
     ap.add_argument('--radii', type=float, nargs='+', default=[.5, 2.],
                     help='run E: data radii r, data (-r,-1),(r,1). Default: 0.5 2')
+    ap.add_argument('--optimizer', choices=sorted(OPTIMIZERS), default='gd',
+                    help='run E: gd (default) or adam (beta1=0.9, beta2=0.999, eps=1e-8, learning rate 0.05)')
     ap.add_argument('--steps', type=float, default=None, help='override the step budget (e.g. 1e7 for a pilot)')
     ap.add_argument('--out', default=None, help='output directory. Default: results_<exp>')
     args = ap.parse_args()
@@ -483,7 +532,7 @@ def main():
         print(f'single thread: {n/dt:.3e} steps/s', flush=True)
         return
     if args.exp != 'test':
-        run_experiment(args.exp, args.workers, kernel, cmd, tests, args.radii, args.steps, args.out)
+        run_experiment(args.exp, args.workers, kernel, cmd, tests, args.radii, args.steps, args.out, args.optimizer)
 
 
 if __name__ == '__main__':

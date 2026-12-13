@@ -197,6 +197,7 @@ python run_experiment.py B
 python run_experiment.py C
 python run_experiment.py D
 python run_experiment.py E --radii 0.5 2
+python run_experiment.py E --optimizer adam --radii 0.5 1 2 --out results_E_adam
 python analyze.py
 ```
 
@@ -222,6 +223,7 @@ python run_experiment.py A --workers 12
 | `exp`      | `test`, `A`, `B`, `C`, `D`, `E`, or `calibrate`                             |
 | `--workers`| Thread pool size for training. Default: `os.cpu_count()`                    |
 | `--radii`  | Run E: data radii ( r ). Default: `0.5 2`                                    |
+| `--optimizer` | Run E: `gd` (default) or `adam` (β₁ = 0.9, β₂ = 0.999, ε = 10⁻⁸, learning rate 0.05, as in `wide_network_experiments/core.py`) |
 | `--steps`  | Override the step budget, for example `1e7`                                 |
 | `--out`    | Output directory. Default: `results_<exp>`                                  |
 

@@ -13,9 +13,11 @@
 
 // Parameters are [w1,b1,w2,b2,v1,v2]. All six gradients use the old iterate.
 // Data are (-r,-1) and (r,1), with r = radius[run].
+// optimizer[run]: 0 = gradient descent, 1 = Adam (beta1, beta2, eps; bias-corrected, moments start at 0).
+// With fixed output weights, v1 and v2 are not updated and their Adam moments are unused.
 KERNEL_EXPORT void train_batch(const double* initial, const double* lr, const double* radius,
-    const int* train_output, int n, const int64_t* checkpoints, int k,
-    int64_t filter_step, double filter_loss, int threads,
+    const int* train_output, const int* optimizer, int n, const int64_t* checkpoints, int k,
+    int64_t filter_step, double filter_loss, int threads, double beta1, double beta2, double eps,
     double* snapshots, int* status, int64_t* stop_step) {
 #ifdef _OPENMP
     omp_set_num_threads(threads);
@@ -26,6 +28,9 @@ KERNEL_EXPORT void train_batch(const double* initial, const double* lr, const do
         double w2=initial[6*run+2], b2=initial[6*run+3];
         double v1=initial[6*run+4], v2=initial[6*run+5];
         const double eta=lr[run], r=radius[run];
+        const bool adam=optimizer[run]==1;
+        double m[6]={0,0,0,0,0,0}, s[6]={0,0,0,0,0,0};
+        double bc1=1.0, bc2=1.0;            // beta1^t, beta2^t
         int next=0;
         status[run]=0;
         for (int64_t t=0; t<=checkpoints[k-1]; ++t) {
@@ -53,8 +58,20 @@ KERNEL_EXPORT void train_batch(const double* initial, const double* lr, const do
             const double dw1=r*v1*(-gm1+gp1), db1=v1*(gm1+gp1);
             const double dw2=r*v2*(-gm2+gp2), db2=v2*(gm2+gp2);
             const double dv1=cm*rm1+cp*rp1, dv2=cm*rm2+cp*rp2;
-            w1-=eta*dw1; b1-=eta*db1; w2-=eta*dw2; b2-=eta*db2;
-            if (train_output[run]) {v1-=eta*dv1; v2-=eta*dv2;}
+            if (!adam) {
+                w1-=eta*dw1; b1-=eta*db1; w2-=eta*dw2; b2-=eta*db2;
+                if (train_output[run]) {v1-=eta*dv1; v2-=eta*dv2;}
+            } else {
+                bc1*=beta1; bc2*=beta2;
+                const double c1=1.0-bc1, c2=1.0-bc2;
+                auto step=[&](int j, double g) {   // Adam step for parameter j with gradient g
+                    m[j]=beta1*m[j]+(1.0-beta1)*g;
+                    s[j]=beta2*s[j]+(1.0-beta2)*g*g;
+                    return eta*(m[j]/c1)/(std::sqrt(s[j]/c2)+eps);
+                };
+                w1-=step(0,dw1); b1-=step(1,db1); w2-=step(2,dw2); b2-=step(3,db2);
+                if (train_output[run]) {v1-=step(4,dv1); v2-=step(5,dv2);}
+            }
         }
     }
 }
