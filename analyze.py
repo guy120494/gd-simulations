@@ -404,17 +404,21 @@ def _radius_subset(d, r):
 def load_merged(dirs):
     """Concatenate the runs of several run E folders. They must share the checkpoint grid (same step budget)."""
     parts = [dict(np.load(x/'trajectories.npz')) for x in dirs]
+    for p in parts:                       # folders written before --optimizer existed are gradient descent
+        p.setdefault('optimizer', np.full(len(p['seed']), 'gd'))
     for p in parts[1:]:
         if not np.array_equal(p['checkpoints'], parts[0]['checkpoints']):
             raise ValueError('run E folders have different step budgets; pass them separately with --e-dir')
     return {k: parts[0][k] if k == 'checkpoints' else np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
 
-def analyze_E(d, dB, plt):
+def analyze_E(d, dB, plt, optimizer='gd'):
     """Rate vs data radius r (data (-r,-1),(r,1)). Gaps are divided by r, the largest possible margin.
     r = 1 is taken from run B when results_E has no r = 1 runs and the checkpoints match (same seeds, settings)."""
-    if dB is not None and not np.any(d['radius'] == 1) and np.array_equal(dB['checkpoints'], d['checkpoints']):
-        dB = {**dB, 'radius': np.ones(len(dB['seed']))}
+    tag, opt_name = ('', 'GD') if optimizer == 'gd' else (f'_{optimizer}', optimizer.capitalize())
+    if (optimizer == 'gd' and dB is not None and not np.any(d['radius'] == 1)
+            and np.array_equal(dB['checkpoints'], d['checkpoints'])):     # run B is GD: r = 1 for GD only
+        dB = {**dB, 'radius': np.ones(len(dB['seed'])), 'optimizer': np.full(len(dB['seed']), 'gd')}
         d = {k: d[k] if k == 'checkpoints' else np.concatenate([d[k], dB[k]]) for k in d}
     t = d['checkpoints']
     radii = sorted(set(d['radius'].tolist()))
@@ -458,19 +462,19 @@ def analyze_E(d, dB, plt):
             ax.set_title(f'{COHORT_NAME[cohort]}, {MODE_NAME[j].lower()}', fontsize=10, color=INK)
         axes[i, 0].set_ylabel('Gap / r (median)')
     for ax in axes[1]:
-        ax.set_xlabel('GD updates')
+        ax.set_xlabel(f'{opt_name} updates')
     axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
-    fig.text(.45, -.01, 'Data (−r, −1), (r, 1); gap = r − min boundary distance. Median over matched pairs, η = 0.05. '
+    fig.text(.45, -.01, f'{opt_name}, η = 0.05. Data (−r, −1), (r, 1); gap = r − min boundary distance. Median over matched pairs. '
              'Straight line = power law in t; nearly flat = 1/(ln t)^α.', ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
-    save(fig, 'E_rate_vs_radius')
+    save(fig, f'E_rate_vs_radius{tag}')
     plt.close(fig)
     if .5 in radii:
-        out['r0.5_local_slope'] = plot_E_vs_1_over_t(_radius_subset(d, .5), .5, plt)
+        out['r0.5_local_slope'] = plot_E_vs_1_over_t(_radius_subset(d, .5), .5, plt, opt_name, tag)
     return out
 
 
-def plot_E_vs_1_over_t(d, r, plt, half_window=5):
+def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
     """Gap / r at one radius against a 1/t reference line, and the local slope -d ln(gap)/d ln t.
     A local slope above 1 means the gap shrinks faster than 1/t."""
     t = d['checkpoints']
@@ -513,13 +517,13 @@ def plot_E_vs_1_over_t(d, r, plt, half_window=5):
         bx.set_ylabel('Local slope −d ln(gap)/d ln t')
         bx.set_title('Above the dashed line = faster than 1/t', fontsize=10, color=INK)
     for ax in axes[1]:
-        ax.set_xlabel('GD updates')
+        ax.set_xlabel(f'{opt_name} updates')
     axes[0, 0].legend(loc='lower left', fontsize=8.5)
     axes[0, 1].legend(loc='upper left', fontsize=8.5)
-    fig.text(.5, -.01, f'Data (−{r:g}, −1), ({r:g}, 1), η = 0.05. Left: median over matched pairs. '
+    fig.text(.5, -.01, f'{opt_name}, η = 0.05. Data (−{r:g}, −1), ({r:g}, 1). Left: median over matched pairs. '
              'Right: median over runs of the slope fitted across half a decade.', ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
-    save(fig, f'E_r{r:g}_vs_1_over_t'.replace('.', 'p'))
+    save(fig, f'E_r{r:g}_vs_1_over_t'.replace('.', 'p')+tag)
     plt.close(fig)
     return out
 
@@ -547,8 +551,13 @@ def main():
     e_dirs = [Path(x) for x in args.e_dir] if args.e_dir else sorted(ROOT.glob('results_E*'))
     e_dirs = [x for x in e_dirs if (x/'trajectories.npz').exists()]
     if e_dirs:
-        summary['E_radius'] = analyze_E(load_merged(e_dirs), load('B'), plt)
-        summary['E_radius']['folders'] = [x.name for x in e_dirs]
+        dE = load_merged(e_dirs)
+        dB = load('B')
+        for opt in sorted(set(dE['optimizer'].tolist())):      # GD and Adam are analysed separately
+            key = 'E_radius' if opt == 'gd' else f'E_radius_{opt}'
+            summary[key] = analyze_E({k: v if k == 'checkpoints' else v[dE['optimizer'] == opt]
+                                      for k, v in dE.items()}, dB, plt, opt)
+            summary[key]['folders'] = [x.name for x in e_dirs]
     metas = {exp: ROOT/f'results_{exp}'/'meta.json' for exp in 'ABCD'}
     metas.update({x.name: x/'meta.json' for x in e_dirs})
     for exp, m in metas.items():
