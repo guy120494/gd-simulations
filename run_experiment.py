@@ -8,6 +8,7 @@ Usage (from this directory):
     python run_experiment.py D             # learning-rate sensitivity
     python run_experiment.py E             # rate run of B with data (-r,-1),(r,1), r in --radii
     python run_experiment.py E --optimizer adam   # the same with Adam (beta1=0.9, beta2=0.999, eps=1e-8)
+    python run_experiment.py E --optimizer adam0  # the same with Adam at eps=0 (no switch to GD-like steps)
     python analyze.py                      # figures + summary from results_*/
 
 Model, data, loss, optimiser and margin are identical to the pilot
@@ -37,7 +38,7 @@ PAPER_RUNS_ZIP = ROOT.parent/'gd 0.05.zip'   # paper's GD eta=0.05 run (1,000 He
 FILTER_STEP, FILTER_LOSS = 10_000, 0.5
 DECADES = [10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000]
 PARAM_NAMES = ['w1', 'b1', 'w2', 'b2', 'v1', 'v2']
-OPTIMIZERS = {'gd': 0, 'adam': 1}
+OPTIMIZERS = {'gd': 0, 'adam': 1, 'adam0': 2}   # adam0: Adam with eps = 0, kernel keeps it finite
 ADAM = dict(beta1=.9, beta2=.999, eps=1e-8)     # same as wide_network_experiments/core.py (paper's Adam runs)
 
 
@@ -158,7 +159,7 @@ def build_kernel():
     return kernel, cmd
 
 
-def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP, r=1., opt='gd'):
+def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP, r=1., opt='gd', eps=ADAM['eps']):
     k = len(checkpoints)
     snaps = np.full((1, k, 6), np.nan)
     status = np.zeros(1, dtype=np.int32)
@@ -166,7 +167,7 @@ def run_one(kernel, p, lr, mode, checkpoints, filter_step=FILTER_STEP, r=1., opt
     kernel(np.ascontiguousarray([p], dtype=np.float64), np.array([lr], dtype=np.float64),
            np.array([r], dtype=np.float64), np.array([mode], dtype=np.int32),
            np.array([OPTIMIZERS[opt]], dtype=np.int32), 1, checkpoints, k, filter_step, FILTER_LOSS, 1,
-           ADAM['beta1'], ADAM['beta2'], ADAM['eps'], snaps, status, stop)
+           ADAM['beta1'], ADAM['beta2'], eps, snaps, status, stop)
     return snaps[0], int(status[0]), int(stop[0])
 
 
@@ -239,6 +240,7 @@ def self_test(kernel):
                  independently_checked_random_margins=checked)
     tests.update(radius_test(kernel))
     tests.update(adam_test(kernel))
+    tests.update(adam0_test(kernel))
     tests.update(paper_init_check())
     return tests
 
@@ -290,8 +292,9 @@ def radius_test(kernel, radii=(.5, 2.)):
                 radius_independently_checked_random_margins=checked)
 
 
-def adam_numpy(p, lr, mode, steps, r):
-    """Reference Adam in numpy (same update as wide_network_experiments/core.py)."""
+def adam_numpy(p, lr, mode, steps, r, eps=ADAM['eps']):
+    """Reference Adam in numpy (same update as wide_network_experiments/core.py).
+    With eps=0 a coordinate whose second moment is 0 is not moved, as in the kernel's adam0."""
     p = p.copy()
     m, s = np.zeros(6), np.zeros(6)
     n = 6 if mode else 4
@@ -299,7 +302,8 @@ def adam_numpy(p, lr, mode, steps, r):
         _, g = loss_grad(p, r)
         m = ADAM['beta1']*m+(1-ADAM['beta1'])*g
         s = ADAM['beta2']*s+(1-ADAM['beta2'])*g*g
-        upd = lr*(m/(1-ADAM['beta1']**t))/(np.sqrt(s/(1-ADAM['beta2']**t))+ADAM['eps'])
+        den = np.sqrt(s/(1-ADAM['beta2']**t))+eps
+        upd = lr*(m/(1-ADAM['beta1']**t))/np.where(den > 0, den, 1.)
         p[:n] -= upd[:n]
     return p
 
@@ -321,6 +325,37 @@ def adam_test(kernel):
                 if not mode:
                     assert np.array_equal(out[-1, 4:], p[4:])
     return dict(adam_compiled_vs_numpy_max_relative_error=max_err)
+
+
+def adam0_test(kernel):
+    """adam0 (eps = 0, rescaled moments) against the numpy reference over 200 steps, and against the
+    unscaled kernel Adam with eps = 0 over 10^4 steps, where the loss (about 1e-5) has not underflowed yet."""
+    rng = np.random.default_rng(13579)
+    max_short = max_long = 0.
+    long_runs = 0
+    for r in (.5, 1., 2.):
+        for trial in range(5):
+            p = rng.normal(scale=.5, size=6)
+            for mode in (0, 1):
+                out, st, _ = run_one(kernel, p, .05, mode, np.array([0, 200], dtype=np.int64),
+                                     filter_step=-1, r=r, opt='adam0')
+                ref = adam_numpy(p, .05, mode, 200, r, eps=0.)
+                err = float(np.max(abs(ref-out[-1])/(1+abs(ref))))
+                max_short = max(max_short, err)
+                assert st == 0 and err < 1e-10, (r, trial, mode, err)
+        for p in (he_inits(3)[2], box_inits(1)[0]):
+            for mode in (0, 1):
+                cps = np.array([0, 10**4], dtype=np.int64)
+                a, st_a, _ = run_one(kernel, p, .05, mode, cps, filter_step=-1, r=r, opt='adam0')
+                b, st_b, _ = run_one(kernel, p, .05, mode, cps, filter_step=-1, r=r, opt='adam', eps=0.)
+                if st_b == 0 and np.all(np.isfinite(b[-1])):     # plain eps = 0 gives 0/0 on a dead coordinate
+                    err = float(np.max(abs(a[-1]-b[-1])/(1+abs(b[-1]))))
+                    max_long = max(max_long, err)
+                    long_runs += 1
+                    assert st_a == 0 and err < 1e-8, (r, mode, err)
+    assert long_runs >= 6, long_runs
+    return dict(adam0_vs_numpy_200_steps_max_relative_error=max_short,
+                adam0_vs_unscaled_1e4_steps_max_relative_error=max_long, adam0_unscaled_runs_compared=long_runs)
 
 
 def paper_init_check():
@@ -495,7 +530,7 @@ def run_experiment(exp, workers, kernel, compile_cmd, tests, radii=(.5, 2.), ste
                 w.writerow([i, it[0], it[1], it[2], it[3], it[4], it[6], it[7], int(checkpoints[j]), losses[i, j],
                             margins[i, j], gaps[i, j], *params[i, j]])
     meta = dict(experiment=exp, steps=steps, radii=sorted(set(radii.tolist())), optimizer=sorted(set(opts.tolist())),
-                adam=ADAM if 'adam' in opts else None, runs=len(items), completed=int((status == 0).sum()),
+                adam=({**ADAM, 'eps': 0.} if 'adam0' in opts else ADAM) if 'adam' in opts or 'adam0' in opts else None, runs=len(items), completed=int((status == 0).sum()),
                 filter_failed=int((status == 1).sum()), nonfinite=int((status == 2).sum()),
                 train_seconds=train_s, measure_seconds=measure_s, workers=workers,
                 filter=f'loss < {FILTER_LOSS} at step {FILTER_STEP}; failures stopped',
@@ -514,7 +549,8 @@ def main():
     ap.add_argument('--radii', type=float, nargs='+', default=[.5, 2.],
                     help='run E: data radii r, data (-r,-1),(r,1). Default: 0.5 2')
     ap.add_argument('--optimizer', choices=sorted(OPTIMIZERS), default='gd',
-                    help='run E: gd (default) or adam (beta1=0.9, beta2=0.999, eps=1e-8, learning rate 0.05)')
+                    help='run E: gd (default), adam (beta1=0.9, beta2=0.999, eps=1e-8, learning rate 0.05) '
+                         'or adam0 (the same with eps=0)')
     ap.add_argument('--steps', type=float, default=None, help='override the step budget (e.g. 1e7 for a pilot)')
     ap.add_argument('--out', default=None, help='output directory. Default: results_<exp>')
     args = ap.parse_args()
