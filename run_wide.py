@@ -1,0 +1,427 @@
+"""Run F: run E's rate experiment for a wide network on high-dimensional disk data.
+
+Usage (from this directory):
+    python run_wide.py test                                  # self-tests only
+    python run_wide.py F --radii 0.5 1 2 --optimizer gd      # the run (default k=10, d=5, n=20, 1e9 steps)
+
+Model: f(x) = sum_j v_j ReLU(W_j . x + b_j), k neurons, x in R^d, mean exponential loss, full-batch training in float64
+(compiled kernel wide_kernel.cpp). Output weights fixed at v = (+1,...,+1,-1,...,-1) (mode 0) or trained (mode 1).
+Data: the disk dataset of wide_network_experiments/disk_dataset.py (n points, half per class, first coordinate +-1, the
+other d-1 coordinates uniform in the ball of radius sqrt(d)) with the first coordinate moved to +-r. The hyperplane
+x_1 = 0 separates the classes with margin r; gap = r - margin, where margin is the exact distance from the nearest data
+point to the zero set {f = 0} (0 if a point is misclassified).
+Initialisation and data per seed as in wide_network_experiments/experiment_disks.py: data from seed s, He weights
+W ~ N(0, 2/d) and b = 0 from default_rng(s+1). Runs whose loss is not below 1/n at step 10,000 are stopped (status 1);
+for n = 2 this is run E's filter.
+"""
+import argparse
+import csv
+import ctypes
+import json
+import os
+import platform
+import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import numpy as np
+import quadprog
+
+from run_experiment import ADAM, DECADES, FILTER_STEP, OPTIMIZERS, ROOT, compile_library, make_checkpoints
+from wide_network_experiments.disk_dataset import create_disk_dataset
+
+DEFAULT_SEEDS = list(range(42, 42+50))       # experiment_disks uses seed 42 + run index
+
+
+# ----------------------------------------------------------------------------- data, model
+def disk_data(seed, n, d, r):
+    X, y = create_disk_dataset(n, d, seed=seed)
+    X = X.copy()
+    X[:, 0] *= r
+    return X, y
+
+
+def he_init(seed, k, d):
+    rng = np.random.default_rng(seed+1)
+    W = rng.standard_normal((k, d))*np.sqrt(2./d)
+    v = np.concatenate([np.ones(k//2), -np.ones(k-k//2)])
+    return np.concatenate([W.ravel(), np.zeros(k), v])
+
+
+def unpack(theta, k, d):
+    return theta[:k*d].reshape(k, d), theta[k*d:k*d+k], theta[k*d+k:]
+
+
+def forward(theta, X, k, d):
+    W, b, v = unpack(theta, k, d)
+    return np.maximum(X@W.T+b, 0.)@v
+
+
+def log_loss_grad(theta, X, y, k, d):
+    """log of the mean exponential loss, and the gradient of the mean loss divided by the loss scale e^L (L = max_i -y_i f_i).
+    Returns (log_loss, L, scaled gradient): true gradient = e^L * scaled gradient."""
+    W, b, v = unpack(theta, k, d)
+    pre = X@W.T+b
+    act = np.maximum(pre, 0.)
+    z = -y*(act@v)
+    L = z.max()
+    e = np.exp(z-L)
+    n = len(y)
+    c = -y*e/n
+    dpre = c[:, None]*v[None, :]*(pre > 0)
+    g = np.concatenate([(dpre.T@X).ravel(), dpre.sum(0), act.T@c])
+    return L+np.log(e.mean()), L, g
+
+
+def loss_grad(theta, X, y, k, d):
+    lg, L, g = log_loss_grad(theta, X, y, k, d)
+    return float(np.exp(lg)), g*np.exp(L)
+
+
+# ----------------------------------------------------------------------------- exact distance to the zero set
+def polyhedron_distance(x, G, h, a=None, c=None):
+    """Euclidean distance from x to {z : G z <= h, a.z + c = 0} (equality optional); inf if the set is empty.
+    Projection by quadprog (Goldfarb-Idnani dual active-set method): min 1/2 |z|^2 - x.z  s.t.  C^T z >= b."""
+    eq = a is not None
+    C = np.column_stack([a, -G.T]) if eq else -G.T
+    b = np.r_[-c, -h] if eq else -h
+    try:
+        z = quadprog.solve_qp(np.eye(len(x)), np.asarray(x, dtype=float), np.ascontiguousarray(C, dtype=float),
+                              np.asarray(b, dtype=float), meq=1 if eq else 0)[0]
+    except ValueError:                     # "constraints are inconsistent, no solution"
+        return np.inf
+    return float(np.linalg.norm(z-x))
+
+
+def zero_set_distances(theta, X, k, d):
+    """Exact distance from each row of X to {x : f(x) = 0}.
+
+    f is linear on each activation region R_s = {x : W_j x + b_j >= 0 if s_j else <= 0}, f = a_s.x + c_s with
+    a_s = W^T (v*s), c_s = b.(v*s). The zero set is the union over s of {a_s.x + c_s = 0} within R_s, together with the
+    regions on which f is identically 0 (a_s = 0, c_s = 0; e.g. s = 0 where every neuron is off). For each point the
+    patterns are visited in increasing order of the distance to their hyperplane, a lower bound, until it exceeds the
+    best distance found."""
+    W, b, v = unpack(theta, k, d)
+    pats = ((np.arange(2**k)[:, None] >> np.arange(k)) & 1).astype(bool)      # (2^k, k)
+    vs = pats*v
+    A = vs@W                                                                    # (2^k, d)
+    C = vs@b
+    anorm = np.linalg.norm(A, axis=1)
+    scale = np.abs(vs)@(np.linalg.norm(W, axis=1)+np.abs(b))+1e-300
+    flat = anorm <= 1e-13*scale                                                  # f constant on the region
+    zero_region = flat & (np.abs(C) <= 1e-13*scale)
+    signs = np.where(pats, -1., 1.)                                              # s_j=1: -(Wx+b) <= 0
+    out = np.full(len(X), np.inf)
+    for i, x in enumerate(X):
+        best = np.inf
+        for s in np.flatnonzero(zero_region):
+            G = signs[s][:, None]*W
+            best = min(best, polyhedron_distance(x, G, -signs[s]*b))
+        lb = np.full(len(A), np.inf)
+        nz = ~flat
+        lb[nz] = np.abs(A[nz]@x+C[nz])/anorm[nz]
+        for s in np.argsort(lb):
+            if not lb[s] < best:
+                break
+            a, c = A[s], C[s]
+            foot = x-(a@x+c)/(a@a)*a
+            G = signs[s][:, None]*W
+            h = -signs[s]*b
+            if np.all(G@foot-h <= 1e-10*(np.abs(G)@np.abs(foot)+np.abs(h)+1.)):
+                best = lb[s]                                  # foot of the perpendicular lies in the region
+            else:
+                best = min(best, polyhedron_distance(x, G, h, a, c))
+        out[i] = best
+    return out
+
+
+def margin_of(theta, X, y, k, d):
+    """(margin, distances): margin = min distance to the zero set, 0 if a point is on the wrong side or on it."""
+    if not np.all(np.isfinite(theta)):
+        return np.nan, np.full(len(X), np.nan)
+    dist = zero_set_distances(theta, X, k, d)
+    if np.any(y*forward(theta, X, k, d) <= 0):
+        return 0., dist
+    return float(dist.min()), dist
+
+
+# ----------------------------------------------------------------------------- kernel
+def build_wide_kernel():
+    dll, cmd = compile_library('wide_kernel.cpp')
+    kernel = dll.train_wide
+    dptr = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
+    iptr = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
+    lptr = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')
+    kernel.argtypes = [dptr, dptr, dptr, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                       ctypes.c_double, ctypes.c_int, ctypes.c_int, lptr, ctypes.c_int,
+                       ctypes.c_int64, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                       dptr, iptr, lptr]
+    kernel.restype = None
+    return kernel, cmd
+
+
+def run_one(kernel, theta, X, y, k, d, lr, mode, opt, checkpoints, filter_step=FILTER_STEP, eps=ADAM['eps']):
+    checkpoints = np.ascontiguousarray(checkpoints, dtype=np.int64)
+    snaps = np.full((len(checkpoints), len(theta)), np.nan)
+    status = np.zeros(1, dtype=np.int32)
+    stop = np.zeros(1, dtype=np.int64)
+    kernel(np.ascontiguousarray(theta, dtype=np.float64), np.ascontiguousarray(X, dtype=np.float64),
+           np.ascontiguousarray(y, dtype=np.float64), len(y), d, k, lr, int(mode), OPTIMIZERS[opt],
+           checkpoints, len(checkpoints), filter_step, 1./len(y), ADAM['beta1'], ADAM['beta2'], eps,
+           snaps, status, stop)
+    return snaps, int(status[0]), int(stop[0])
+
+
+# ----------------------------------------------------------------------------- tests
+def train_numpy(theta, X, y, k, d, lr, mode, opt, steps, eps=ADAM['eps']):
+    theta = theta.copy()
+    ntrain = len(theta) if mode else k*d+k
+    m, s = np.zeros_like(theta), np.zeros_like(theta)
+    b1, b2 = ADAM['beta1'], ADAM['beta2']
+    for t in range(1, steps+1):
+        g = loss_grad(theta, X, y, k, d)[1]
+        if opt == 'gd':
+            upd = lr*g
+        else:
+            e = 0. if opt == 'adam0' else eps
+            m = b1*m+(1-b1)*g
+            s = b2*s+(1-b2)*g*g
+            den = np.sqrt(s/(1-b2**t))+e
+            upd = lr*(m/(1-b1**t))/np.where(den > 0, den, 1.)
+        theta[:ntrain] -= upd[:ntrain]
+    return theta
+
+
+def self_test(kernel):
+    import run_experiment as E
+    rng = np.random.default_rng(112358)
+    res = {}
+    # gradient: finite differences
+    worst = 0.
+    for _ in range(10):
+        k, d, n = 4, 3, 6
+        th = rng.normal(size=k*(d+2))
+        X, y = rng.normal(size=(n, d)), np.sign(rng.normal(size=n))
+        g = loss_grad(th, X, y, k, d)[1]
+        fd = np.array([(loss_grad(th+e, X, y, k, d)[0]-loss_grad(th-e, X, y, k, d)[0])/2e-6 for e in np.eye(len(th))*1e-6])
+        worst = max(worst, float(np.max(abs(fd-g)/(1+abs(g)))))
+    assert worst < 1e-6, worst
+    res['wide_finite_difference_max_relative_error'] = worst
+    # kernel vs numpy, every optimizer and mode
+    worst = 0.
+    k, d, n = 10, 5, 20
+    for seed in (42, 43):
+        X, y = disk_data(seed, n, d, .7)
+        th = he_init(seed, k, d)
+        for opt, steps in (('gd', 300), ('adam', 200), ('adam0', 200)):
+            for mode in (0, 1):
+                out, st, _ = run_one(kernel, th, X, y, k, d, .05, mode, opt, [0, steps], filter_step=-1)
+                ref = train_numpy(th, X, y, k, d, .05, mode, opt, steps)
+                err = float(np.max(abs(out[-1]-ref)/(1+abs(ref))))
+                worst = max(worst, err)
+                assert st == 0 and err < 1e-10, (opt, mode, err)
+                if not mode:
+                    assert np.array_equal(out[-1, -k:], th[-k:])
+    res['wide_kernel_vs_numpy_max_relative_error'] = worst
+    # adam0 vs the unscaled eps = 0 Adam of the kernel over 1e4 steps (no underflow yet)
+    worst = 0.
+    for seed in (42, 43):
+        X, y = disk_data(seed, n, d, 1.)
+        th = he_init(seed, k, d)
+        for mode in (0, 1):
+            a, sa, _ = run_one(kernel, th, X, y, k, d, .05, mode, 'adam0', [0, 10**4], filter_step=-1)
+            b, sb, _ = run_one(kernel, th, X, y, k, d, .05, mode, 'adam', [0, 10**4], filter_step=-1, eps=0.)
+            if sb == 0 and np.all(np.isfinite(b[-1])):
+                worst = max(worst, float(np.max(abs(a[-1]-b[-1])/(1+abs(b[-1])))))
+    assert worst < 1e-8, worst
+    res['wide_adam0_vs_unscaled_1e4_max_relative_error'] = worst
+    # k = 2, d = 1, data (-r,-1),(r,1): the wide kernel reproduces run E's kernel
+    kE, _ = E.build_kernel()
+    worst = 0.
+    for r in (.5, 2.):
+        for p in (E.he_inits(5)[3], E.box_inits(1)[0]):
+            th = np.array([p[0], p[2], p[1], p[3], p[4], p[5]])
+            X, y = np.array([[-r], [r]]), np.array([-1., 1.])
+            for opt in ('gd', 'adam', 'adam0'):
+                for mode in (0, 1):
+                    a, _, _ = run_one(kernel, th, X, y, 2, 1, .05, mode, opt, [0, 10**4])
+                    b, _, _ = E.run_one(kE, p, .05, mode, np.array([0, 10**4], dtype=np.int64), r=r, opt=opt)
+                    bb = np.array([b[-1][0], b[-1][2], b[-1][1], b[-1][3], b[-1][4], b[-1][5]])
+                    worst = max(worst, float(np.max(abs(a[-1]-bb)/(1+abs(bb)))))
+    assert worst < 1e-9, worst
+    res['wide_k2_d1_vs_run_E_kernel_max_relative_error'] = worst
+    res.update(distance_test(rng))
+    return res
+
+
+def distance_test(rng):
+    import run_experiment as E
+    res = {}
+    # d = 1, k = 2: run E's exact 1-D margin
+    worst, cnt = 0., 0
+    for _ in range(300):
+        r = rng.choice([.5, 1., 2.])
+        p = rng.normal(size=6)
+        if not E.outputs(p, [-r, r])[0] < 0 < E.outputs(p, [-r, r])[1]:
+            continue
+        th = np.array([p[0], p[2], p[1], p[3], p[4], p[5]])
+        m, _ = margin_of(th, np.array([[-r], [r]]), np.array([-1., 1.]), 2, 1)
+        worst = max(worst, abs(m-E.exact_margin(p, r)))
+        cnt += 1
+    assert worst < 1e-12, worst
+    res.update(distance_vs_1d_margin_max_abs_error=worst, distance_vs_1d_margin_cases=cnt)
+    # d = 2: brute force along 5000 rays from each point (an upper bound that is close for many rays)
+    worst, cnt = 0., 0
+    for trial in range(15):
+        k = 4
+        th = rng.normal(size=k*4)
+        if trial % 3 == 0:
+            th[2*k:3*k] = -np.abs(th[2*k:3*k])-1.          # a large region where every neuron is off (f = 0)
+        X = rng.normal(size=(3, 2))
+        dist = zero_set_distances(th, X, k, 2)
+        ang = np.linspace(0, 2*np.pi, 5000, endpoint=False)
+        U = np.c_[np.cos(ang), np.sin(ang)]
+        for i, x in enumerate(X):
+            s0 = np.sign(forward(th, x[None], k, 2)[0])
+            if s0 == 0:
+                continue
+            ts = np.linspace(0, 6, 601)[1:]
+            F = np.array([forward(th, x+t*U, k, 2) for t in ts])*s0     # (ts, rays)
+            hit = F <= 0
+            first = np.where(hit.any(0), hit.argmax(0), -1)
+            ok = first >= 0
+            if not ok.any():
+                assert dist[i] > 6-1e-9 or not np.isfinite(dist[i]), (dist[i],)
+                continue
+            lo = np.where(first[ok] > 0, ts[np.maximum(first[ok]-1, 0)], 0.)
+            hi = ts[first[ok]]
+            for _ in range(60):                                         # bisection on every hit ray
+                mid = (lo+hi)/2
+                fm = forward(th, x+mid[:, None]*U[ok], k, 2)*s0
+                hi = np.where(fm <= 0, mid, hi)
+                lo = np.where(fm <= 0, lo, mid)
+            ref = hi.min()
+            assert dist[i] <= ref+1e-9, (trial, i, dist[i], ref)
+            assert ref-dist[i] <= 2e-3*(1+ref), (trial, i, dist[i], ref)
+            worst = max(worst, ref-dist[i])
+            cnt += 1
+    res.update(distance_vs_rays_2d_max_gap=worst, distance_vs_rays_2d_points=cnt)
+    # d = 5, k = 10: rotating and translating the space does not change the distances
+    worst = 0.
+    k, d = 10, 5
+    for seed in range(42, 47):
+        X, y = disk_data(seed, 20, d, .8)
+        th = he_init(seed, k, d)
+        th[k*d:k*d+k] = rng.normal(scale=.3, size=k)
+        Q, _ = np.linalg.qr(rng.normal(size=(d, d)))
+        u = rng.normal(size=d)
+        W, b, v = unpack(th, k, d)
+        th2 = np.concatenate([(W@Q.T).ravel(), b-W@Q.T@u, v])
+        d1 = zero_set_distances(th, X, k, d)
+        d2 = zero_set_distances(th2, X@Q.T+u, k, d)
+        worst = max(worst, float(np.max(abs(d1-d2)/(1+d1))))
+    assert worst < 1e-10, worst
+    res['distance_rotation_invariance_max_relative_error'] = worst
+    return res
+
+
+# ----------------------------------------------------------------------------- run
+def _measure(args):
+    params, X, y, k, d = args
+    n_cp = params.shape[0]
+    margins, losses = np.full(n_cp, np.nan), np.full(n_cp, np.nan)
+    dists = np.full((n_cp, len(y)), np.nan)
+    for j in range(n_cp):
+        if np.all(np.isfinite(params[j])):
+            losses[j] = log_loss_grad(params[j], X, y, k, d)[0]
+            margins[j], dists[j] = margin_of(params[j], X, y, k, d)
+    return margins, dists, losses
+
+
+def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, steps, out):
+    out = Path(out)
+    out.mkdir(exist_ok=True)
+    cps = make_checkpoints(steps)
+    items = [(s, float(r), mode) for r in radii for s in seeds for mode in (0, 1)]
+    data = {(s, r): disk_data(s, n, d, r) for s, r, _ in items}
+    P = k*(d+2)
+    params = np.full((len(items), len(cps), P), np.nan)
+    status = np.zeros(len(items), dtype=np.int32)
+    stops = np.zeros(len(items), dtype=np.int64)
+    print(f'[F] {len(items)} runs: k={k} d={d} n={n} {optimizer} lr={lr}, {steps:.0e} steps, {len(cps)} checkpoints', flush=True)
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(workers) as ex:
+        fut = {ex.submit(run_one, kernel, he_init(s, k, d), *data[(s, r)], k, d, lr, mode, optimizer, cps): i
+               for i, (s, r, mode) in enumerate(items)}
+        for done, f in enumerate(as_completed(fut), 1):
+            i = fut[f]
+            params[i], status[i], stops[i] = f.result()
+            if done % max(1, len(items)//20) == 0 or done == len(items):
+                print(f'[F] {done}/{len(items)} runs, {time.perf_counter()-t0:.0f}s', flush=True)
+    train_s = time.perf_counter()-t0
+    t0 = time.perf_counter()
+    margins = np.full((len(items), len(cps)), np.nan)
+    losses = margins.copy()
+    dists = np.full((len(items), len(cps), n), np.nan)
+    ok = np.flatnonzero(status == 0)
+    with ProcessPoolExecutor(workers) as ex:
+        args = [(params[i], *data[(items[i][0], items[i][1])], k, d) for i in ok]
+        for i, (m, ds, lo) in zip(ok, ex.map(_measure, args)):
+            margins[i], dists[i], losses[i] = m, ds, lo
+    measure_s = time.perf_counter()-t0
+    radius = np.array([it[1] for it in items])
+    gaps = radius[:, None]-margins
+    np.savez_compressed(out/'trajectories.npz', checkpoints=cps, params=params, margins=margins, gaps=gaps,
+                        distances=dists, log_losses=losses, status=status, stop_steps=stops,
+                        seed=np.array([it[0] for it in items]), radius=radius,
+                        train_output=np.array([it[2] for it in items]),
+                        optimizer=np.array([optimizer]*len(items)), lr=np.full(len(items), lr),
+                        k=k, d=d, n=n, X=np.array([data[(it[0], it[1])][0] for it in items]),
+                        y=np.array([data[(it[0], it[1])][1] for it in items]))
+    decs = [t for t in DECADES if 1000 <= t <= steps]
+    idx = {t: int(np.searchsorted(cps, t)) for t in decs}
+    with (out/'runs.csv').open('w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['run', 'seed', 'radius', 'train_output', 'optimizer', 'status', 'stop_step', 'log_loss_T',
+                    'margin_T', *[f'gap_{t:.0e}' for t in decs]])
+        for i, (s, r, mode) in enumerate(items):
+            w.writerow([i, s, r, mode, optimizer, int(status[i]), int(stops[i]), losses[i, -1], margins[i, -1],
+                        *[gaps[i, idx[t]] for t in decs]])
+    meta = dict(experiment='F', k=k, d=d, n=n, radii=list(radii), seeds=list(seeds), optimizer=optimizer, lr=lr,
+                adam=({**ADAM, 'eps': 0.} if optimizer == 'adam0' else ADAM) if optimizer != 'gd' else None,
+                steps=steps, runs=len(items), completed=int((status == 0).sum()),
+                filter_failed=int((status == 1).sum()), nonfinite=int((status == 2).sum()),
+                train_seconds=train_s, measure_seconds=measure_s, workers=workers,
+                filter=f'loss < 1/n at step {FILTER_STEP}; failures stopped', compile_command=cmd,
+                python=platform.python_version(), numpy=np.__version__, machine=platform.platform(), tests=tests,
+                status_codes={'0': 'completed', '1': 'loss filter failed', '2': 'nonfinite'})
+    (out/'meta.json').write_text(json.dumps(meta, indent=2, default=lambda x: x.item()))
+    print(f'[F] done: train {train_s:.0f}s, measure {measure_s:.0f}s, completed {meta["completed"]}/{len(items)}',
+          flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('exp', choices=['test', 'F'])
+    ap.add_argument('--workers', type=int, default=os.cpu_count())
+    ap.add_argument('--k', type=int, default=10, help='width (number of hidden neurons). Default 10')
+    ap.add_argument('--d', type=int, default=5, help='input dimension. Default 5')
+    ap.add_argument('--n', type=int, default=20, help='number of data points. Default 20')
+    ap.add_argument('--radii', type=float, nargs='+', default=[.5, 1., 2.], help='first coordinate of the data is +-r')
+    ap.add_argument('--seeds', type=int, default=len(DEFAULT_SEEDS), help='number of seeds 42, 43, ... Default 50')
+    ap.add_argument('--optimizer', choices=sorted(OPTIMIZERS), default='gd')
+    ap.add_argument('--lr', type=float, default=.05)
+    ap.add_argument('--steps', type=float, default=1e9)
+    ap.add_argument('--out', default=None, help='output directory. Default: results_F_<optimizer>')
+    args = ap.parse_args()
+    kernel, cmd = build_wide_kernel()
+    tests = self_test(kernel)
+    print('VALIDATION', json.dumps(tests), flush=True)
+    if args.exp == 'F':
+        run_F(kernel, cmd, tests, args.workers, args.k, args.d, args.n, args.radii,
+              list(range(42, 42+args.seeds)), args.optimizer, args.lr, int(args.steps),
+              args.out or ROOT/f'results_F_{args.optimizer}')
+
+
+if __name__ == '__main__':
+    main()

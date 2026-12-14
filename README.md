@@ -180,6 +180,15 @@ Runs B and E use the 200 He seeds listed in `configs/rate_seeds.json`. They were
 
 Run E repeats run B with the data moved to ( (-r, -1) ) and ( (r, 1) ). The largest possible margin is then ( r ), so gap = ( r - \text{margin} ), and the analysis compares gap / ( r ). It uses the same He seeds as B (`configs/rate_seeds.json`); at ( r \ne 1 ) some of them can fail the loss filter. Pairs are formed per ( r ). Run E has no ( r = 1 ) runs by default: `analyze.py` takes ( r = 1 ) from run B when the checkpoints match. With ( r = 1 ) the kernel reproduces run B bit for bit.
 
+Run F (`run_wide.py`, kernel `wide_kernel.cpp`) asks the same question for a wide network on high-dimensional data: ( f(x) = \sum_j v_j \mathrm{ReLU}(W_j \cdot x + b_j) ) with ( k = 10 ) neurons on the disk dataset of `wide_network_experiments/disk_dataset.py` (( n = 20 ) points in ( \mathbb{R}^5 )) with the first coordinate moved from ( \pm 1 ) to ( \pm r ). Data and He initialisation per seed are those of `experiment_disks.py` (seeds 42, 43, ...; ( b = 0 ), ( v = (+1, \dots, -1, \dots) ), fixed or trained). The hyperplane ( x_1 = 0 ) has margin ( r ) and gap = ( r - \text{margin} ); with 20 sampled points a network can do better than that hyperplane, so the gap can be negative. The margin is the exact distance from the nearest point to the zero set of ( f ): on each activation region ( f ) is linear and the distance to its zero piece is a projection onto a polyhedron, solved with `quadprog`. Runs whose loss is not below ( 1/n ) at step 10,000 are stopped (for ( n = 2 ) this is run E's filter).
+
+```bash
+python run_wide.py F --optimizer gd --radii 0.5 0.9 0.95 1 1.05 2      # results_F_gd (50 seeds, 1e9 steps)
+sbatch run_F.sbatch --optimizer adam --radii 0.5 0.9 0.95 1 1.05 2   # on the cluster
+```
+
+`python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, a 2-D ray search, and rotation invariance.
+
 ---
 
 # How to Run — Trainable Output Weights

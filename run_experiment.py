@@ -127,28 +127,36 @@ def find_vcvars():
     raise RuntimeError('No C++ compiler: install Visual Studio Build Tools (C++ workload) or set CXX')
 
 
-def build_kernel():
+def compile_library(source='train_kernel.cpp'):
+    """Compile a kernel source in this folder into a shared library; return (ctypes.CDLL, compile command)."""
     build = ROOT/'build'
     build.mkdir(exist_ok=True)
-    src = str(ROOT/'train_kernel.cpp')
+    src = str(ROOT/source)
+    stem = Path(source).stem
     if platform.system() == 'Windows' and 'CXX' not in os.environ:
         # MSVC (Visual Studio Build Tools): cl needs the vcvars64 environment.
-        lib = build/'train_kernel.dll'
+        lib = build/f'{stem}.dll'
         vcvars = find_vcvars()
         cl = f'cl /nologo /O2 /EHsc /std:c++17 /LD "{src}" /Fo"{build}\\\\" /Fe"{lib}"'
-        bat = build/'build.bat'
+        bat = build/f'build_{stem}.bat'
         bat.write_text(f'@echo off\ncall "{vcvars}" >nul\n{cl}\n')
         cmd = [str(bat)]
         subprocess.run(cmd, check=True, cwd=build)
     else:
         # One library per process, so jobs that start together (e.g. on a cluster) never overwrite each other's.
-        lib = build/(f'train_kernel-{os.getpid()}.dll' if platform.system() == 'Windows' else f'train_kernel-{os.getpid()}.so')
+        lib = build/(f'{stem}-{os.getpid()}.dll' if platform.system() == 'Windows' else f'{stem}-{os.getpid()}.so')
         cxx = os.environ.get('CXX', 'c++')
         cmd = [cxx, '-O3', '-std=c++17', '-shared', '-fPIC', src, '-o', str(lib)]
         subprocess.run(cmd, check=True)
-    kernel = ctypes.CDLL(str(lib)).train_batch
-    if platform.system() != 'Windows' and 'train_kernel-' in lib.name:
+    dll = ctypes.CDLL(str(lib))
+    if platform.system() != 'Windows' and f'{stem}-' in lib.name:
         lib.unlink()          # the loaded library stays mapped; nothing is left behind in build/
+    return dll, cmd
+
+
+def build_kernel():
+    dll, cmd = compile_library('train_kernel.cpp')
+    kernel = dll.train_batch
     dptr = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
     iptr = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
     lptr = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')

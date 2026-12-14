@@ -415,7 +415,8 @@ def load_merged(dirs):
 def analyze_E(d, dB, plt, optimizer='gd'):
     """Rate vs data radius r (data (-r,-1),(r,1)). Gaps are divided by r, the largest possible margin.
     r = 1 is taken from run B when results_E has no r = 1 runs and the checkpoints match (same seeds, settings)."""
-    tag, opt_name = ('', 'GD') if optimizer == 'gd' else (f'_{optimizer}', optimizer.capitalize())
+    tag = '' if optimizer == 'gd' else f'_{optimizer}'
+    opt_name = {'gd': 'GD', 'adam': 'Adam', 'adam0': 'Adam (ε = 0)'}.get(optimizer, optimizer)
     if (optimizer == 'gd' and dB is not None and not np.any(d['radius'] == 1)
             and np.array_equal(dB['checkpoints'], d['checkpoints'])):     # run B is GD: r = 1 for GD only
         dB = {**dB, 'radius': np.ones(len(dB['seed'])), 'optimizer': np.full(len(dB['seed']), 'gd')}
