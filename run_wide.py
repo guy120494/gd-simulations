@@ -82,10 +82,36 @@ def loss_grad(theta, X, y, k, d):
 
 
 # ----------------------------------------------------------------------------- exact distance to the zero set
+QP_LOOPED = dict(   # x, G (10 x 5, row-major), h, a, c of a region that unscaled quadprog never finished; see distance_test
+    x=[0.5, 0.2613826691943015, 1.6961350547957146, -0.17425139553545058, -1.407182489295756],
+    a=[6.184600576613841, -1.0650746226342214, -1.4039107739708565, 1.4861247335851384, 0.8848784832883336],
+    c=-1.690327351690261,
+    h=[0.6718196797574771, -1.6888220756702184, -2.2646515228404662, -0.006206868148505965, -3.102973343270694,
+       -4.680135056128503, 0.4096140451722276, 2.061752600574426, 1.6841204835417551, 0.011196341399826637],
+    G=[-0.18641790648020645, -0.0031795357963353282, 0.036697898021077036, 0.2958781417203666, -0.5240420383312396,
+       4.833906596709759, 0.11649605438449624, 0.050630608729515705, -0.6930626335341511, -1.0553060633967704,
+       5.541082477182253, 0.11908281532685651, 0.025334108077901703, -0.5681402852340176, -0.6469769091577967,
+       -1.8919583964283713, 0.8162920631661097, 0.7153269066371757, -0.19771184673761757, -1.1901813451400938,
+       6.498090016013145, 0.07433198709722903, -0.0029351947692570863, -0.25873149829721126, -0.09578409132332816,
+       -8.1011366637403, 1.0101282123616853, 0.06594190956325993, -0.24467331639716108, 0.01474451837257607,
+       -1.8907936852184277, -2.774967693232318, -1.004980937476124, -0.3245199832348449, -0.8245368504634892,
+       -0.5787958242290552, -1.3781780516014936, 0.591359967735392, -0.055104128773383054, -0.38525055680861253,
+       4.29264218018547, -0.24878255946811176, -0.6885838673336808, 1.2884128868475209, -0.3053028618517601,
+       -1.7809478311745572, -0.8188668078348542, -1.3250205410025881, 2.593296299462133, -0.928047751811819])
+
+
 def polyhedron_distance(x, G, h, a=None, c=None):
     """Euclidean distance from x to {z : G z <= h, a.z + c = 0} (equality optional); inf if the set is empty.
-    Projection by quadprog (Goldfarb-Idnani dual active-set method): min 1/2 |z|^2 - x.z  s.t.  C^T z >= b."""
+    Projection by quadprog (Goldfarb-Idnani dual active-set method): min 1/2 |z|^2 - x.z  s.t.  C^T z >= b.
+    Every constraint is scaled to a unit normal first: the set is the same, and on badly scaled constraints quadprog
+    can loop forever (QP_LOOPED below never returned unscaled)."""
     eq = a is not None
+    gn = np.linalg.norm(G, axis=1)
+    gn = np.where(gn > 0, gn, 1.)
+    G, h = G/gn[:, None], h/gn
+    if eq:
+        an = np.linalg.norm(a)
+        a, c = a/an, c/an
     C = np.column_stack([a, -G.T]) if eq else -G.T
     b = np.r_[-c, -h] if eq else -h
     try:
@@ -260,6 +286,13 @@ def self_test(kernel):
 def distance_test(rng):
     import run_experiment as E
     res = {}
+    # regression: a QP from run F (GD, seed 51, r = 0.5, fixed v, step 1.02e8) on which unscaled quadprog looped forever;
+    # 76.93241868655828 is the projection distance from enumerating the KKT active sets
+    q = QP_LOOPED
+    dq = polyhedron_distance(np.array(q['x']), np.array(q['G']).reshape(10, 5), np.array(q['h']), np.array(q['a']),
+                             q['c'])
+    assert abs(dq-76.93241868655828) < 1e-9*76.93241868655828, dq
+    res['distance_regression_qp_relative_error'] = abs(dq/76.93241868655828-1)
     # d = 1, k = 2: run E's exact 1-D margin
     worst, cnt = 0., 0
     for _ in range(300):
