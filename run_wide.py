@@ -28,7 +28,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 from pathlib import Path
 
 import numpy as np
-import quadprog
+from scipy.optimize import nnls
 
 from run_experiment import ADAM, DECADES, FILTER_STEP, OPTIMIZERS, ROOT, compile_library, make_checkpoints
 from wide_network_experiments.disk_dataset import create_disk_dataset
@@ -82,7 +82,7 @@ def loss_grad(theta, X, y, k, d):
 
 
 # ----------------------------------------------------------------------------- exact distance to the zero set
-QP_LOOPED = dict(   # x, G (10 x 5, row-major), h, a, c of a region that unscaled quadprog never finished; see distance_test
+QP_LOOPED = dict(   # x, G (10 x 5, row-major), h, a, c of a region on which quadprog never returned; see distance_test
     x=[0.5, 0.2613826691943015, 1.6961350547957146, -0.17425139553545058, -1.407182489295756],
     a=[6.184600576613841, -1.0650746226342214, -1.4039107739708565, 1.4861247335851384, 0.8848784832883336],
     c=-1.690327351690261,
@@ -102,24 +102,36 @@ QP_LOOPED = dict(   # x, G (10 x 5, row-major), h, a, c of a region that unscale
 
 def polyhedron_distance(x, G, h, a=None, c=None):
     """Euclidean distance from x to {z : G z <= h, a.z + c = 0} (equality optional); inf if the set is empty.
-    Projection by quadprog (Goldfarb-Idnani dual active-set method): min 1/2 |z|^2 - x.z  s.t.  C^T z >= b.
-    Every constraint is scaled to a unit normal first: the set is the same, and on badly scaled constraints quadprog
-    can loop forever (QP_LOOPED below never returned unscaled)."""
-    eq = a is not None
+
+    With u = z - x this is the least-distance problem min |u| s.t. E u >= f, solved as in Lawson & Hanson, Solving Least
+    Squares Problems, ch. 23: scipy's NNLS min |M l - e|, l >= 0, with M = [E^T; f^T] and e = (0, ..., 0, 1); the set is
+    empty when the residual r = M l - e vanishes, and otherwise u = -r[:-1]/r[-1]. NNLS (an active-set method with an
+    iteration limit) always returns; quadprog, used before, looped forever on some regions (QP_LOOPED). The NNLS point is
+    then refined exactly: the least-norm point of the face of the constraints NNLS made active, kept if it is feasible
+    and no longer. Constraints are scaled to unit normals, which leaves the set unchanged."""
     gn = np.linalg.norm(G, axis=1)
     gn = np.where(gn > 0, gn, 1.)
-    G, h = G/gn[:, None], h/gn
-    if eq:
+    E, f = -G/gn[:, None], (G@x-h)/gn
+    if a is not None:
         an = np.linalg.norm(a)
-        a, c = a/an, c/an
-    C = np.column_stack([a, -G.T]) if eq else -G.T
-    b = np.r_[-c, -h] if eq else -h
-    try:
-        z = quadprog.solve_qp(np.eye(len(x)), np.asarray(x, dtype=float), np.ascontiguousarray(C, dtype=float),
-                              np.asarray(b, dtype=float), meq=1 if eq else 0)[0]
-    except ValueError:                     # "constraints are inconsistent, no solution"
+        g = (a@x+c)/an
+        E, f = np.vstack([E, a/an, -a/an]), np.r_[f, -g, g]
+    M = np.vstack([E.T, f])
+    e = np.zeros(len(x)+1)
+    e[-1] = 1.
+    lam = nnls(M, e, maxiter=50*M.shape[1])[0]
+    r = M@lam-e
+    if not r[-1] < -1e-15:
         return np.inf
-    return float(np.linalg.norm(z-x))
+    u = -r[:-1]/r[-1]
+    tol = 1e-9*(1+np.linalg.norm(x)+np.linalg.norm(u))
+    if np.min(E@u-f) < -1e3*tol:           # the NNLS point is outside: the set is empty up to rounding
+        return np.inf
+    act = lam > 0
+    up = np.linalg.lstsq(E[act], f[act], rcond=None)[0]
+    if np.min(E@up-f) >= -tol and np.linalg.norm(up) <= np.linalg.norm(u)*(1+1e-6):
+        u = up
+    return float(np.linalg.norm(u))
 
 
 def zero_set_distances(theta, X, k, d):
@@ -286,7 +298,7 @@ def self_test(kernel):
 def distance_test(rng):
     import run_experiment as E
     res = {}
-    # regression: a QP from run F (GD, seed 51, r = 0.5, fixed v, step 1.02e8) on which unscaled quadprog looped forever;
+    # regression: a QP from run F (GD, seed 51, r = 0.5, fixed v, step 1.02e8) on which quadprog looped forever;
     # 76.93241868655828 is the projection distance from enumerating the KKT active sets
     q = QP_LOOPED
     dq = polyhedron_distance(np.array(q['x']), np.array(q['G']).reshape(10, 5), np.array(q['h']), np.array(q['a']),
