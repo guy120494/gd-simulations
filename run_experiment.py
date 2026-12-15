@@ -136,6 +136,9 @@ def compile_library(source='train_kernel.cpp'):
     if platform.system() == 'Windows' and 'CXX' not in os.environ:
         # MSVC (Visual Studio Build Tools): cl needs the vcvars64 environment.
         lib = build/f'{stem}.dll'
+        if lib.exists() and lib.stat().st_mtime > Path(src).stat().st_mtime:
+            # up to date; also avoids rebuilding a DLL that another running process has loaded (Windows locks it)
+            return ctypes.CDLL(str(lib)), ['(up to date)', str(lib)]
         vcvars = find_vcvars()
         cl = f'cl /nologo /O2 /EHsc /std:c++17 /LD "{src}" /Fo"{build}\\\\" /Fe"{lib}"'
         bat = build/f'build_{stem}.bat'

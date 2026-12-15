@@ -13,11 +13,14 @@ point to the zero set {f = 0} (0 if a point is misclassified).
 Initialisation and data per seed as in wide_network_experiments/experiment_disks.py: data from seed s, He weights
 W ~ N(0, 2/d) and b = 0 from default_rng(s+1). Runs whose loss is not below 1/n at step 10,000 are stopped (status 1);
 for n = 2 this is run E's filter.
+Training is saved to <out>/trained.npz as soon as it ends and margins to <out>/measured.npz every few minutes; the same
+command run again continues from those files.
 """
 import argparse
 import csv
 import ctypes
 import json
+import multiprocessing
 import os
 import platform
 import time
@@ -345,36 +348,74 @@ def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, ste
     items = [(s, float(r), mode) for r in radii for s in seeds for mode in (0, 1)]
     data = {(s, r): disk_data(s, n, d, r) for s, r, _ in items}
     P = k*(d+2)
-    params = np.full((len(items), len(cps), P), np.nan)
-    status = np.zeros(len(items), dtype=np.int32)
-    stops = np.zeros(len(items), dtype=np.int64)
-    print(f'[F] {len(items)} runs: k={k} d={d} n={n} {optimizer} lr={lr}, {steps:.0e} steps, {len(cps)} checkpoints', flush=True)
-    t0 = time.perf_counter()
-    with ThreadPoolExecutor(workers) as ex:
-        fut = {ex.submit(run_one, kernel, he_init(s, k, d), *data[(s, r)], k, d, lr, mode, optimizer, cps): i
-               for i, (s, r, mode) in enumerate(items)}
-        for done, f in enumerate(as_completed(fut), 1):
-            i = fut[f]
-            params[i], status[i], stops[i] = f.result()
-            if done % max(1, len(items)//20) == 0 or done == len(items):
-                print(f'[F] {done}/{len(items)} runs, {time.perf_counter()-t0:.0f}s', flush=True)
-    train_s = time.perf_counter()-t0
-    t0 = time.perf_counter()
+    seeds_a = np.array([it[0] for it in items])
+    radius = np.array([it[1] for it in items])
+    modes = np.array([it[2] for it in items])
+    trained = out/'trained.npz'            # written as soon as training ends, so a later failure keeps it
+    if trained.exists():
+        z = np.load(trained)
+        same = (np.array_equal(z['checkpoints'], cps) and np.array_equal(z['seed'], seeds_a)
+                and np.array_equal(z['radius'], radius) and np.array_equal(z['train_output'], modes)
+                and str(z['optimizer']) == optimizer and float(z['lr']) == lr and int(z['k']) == k
+                and int(z['d']) == d and int(z['n']) == n)
+        if not same:
+            raise SystemExit(f'{trained} is from a different configuration; use another --out')
+        params, status, stops, train_s = z['params'], z['status'], z['stop_steps'], float(z['train_seconds'])
+        print(f'[F] training loaded from {trained}', flush=True)
+    else:
+        params = np.full((len(items), len(cps), P), np.nan)
+        status = np.zeros(len(items), dtype=np.int32)
+        stops = np.zeros(len(items), dtype=np.int64)
+        print(f'[F] {len(items)} runs: k={k} d={d} n={n} {optimizer} lr={lr}, {steps:.0e} steps, {len(cps)} checkpoints',
+              flush=True)
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(workers) as ex:
+            fut = {ex.submit(run_one, kernel, he_init(s, k, d), *data[(s, r)], k, d, lr, mode, optimizer, cps): i
+                   for i, (s, r, mode) in enumerate(items)}
+            for done, f in enumerate(as_completed(fut), 1):
+                i = fut[f]
+                params[i], status[i], stops[i] = f.result()
+                if done % max(1, len(items)//20) == 0 or done == len(items):
+                    print(f'[F] {done}/{len(items)} runs, {time.perf_counter()-t0:.0f}s', flush=True)
+        train_s = time.perf_counter()-t0
+        np.savez(trained, checkpoints=cps, params=params, status=status, stop_steps=stops, seed=seeds_a,
+                 radius=radius, train_output=modes, optimizer=optimizer, lr=lr, k=k, d=d, n=n, train_seconds=train_s)
+        print(f'[F] training saved to {trained}', flush=True)
+
+    # Margins: one task per run; finished runs are saved every few minutes and skipped on a restart.
+    measured = out/'measured.npz'
     margins = np.full((len(items), len(cps)), np.nan)
     losses = margins.copy()
     dists = np.full((len(items), len(cps), n), np.nan)
-    ok = np.flatnonzero(status == 0)
-    with ProcessPoolExecutor(workers) as ex:
-        args = [(params[i], *data[(items[i][0], items[i][1])], k, d) for i in ok]
-        for i, (m, ds, lo) in zip(ok, ex.map(_measure, args)):
-            margins[i], dists[i], losses[i] = m, ds, lo
+    have = np.zeros(len(items), dtype=bool)
+    if measured.exists():
+        z = np.load(measured)
+        margins, losses, dists, have = z['margins'], z['log_losses'], z['distances'], z['have']
+        print(f'[F] {int(have.sum())} runs already measured in {measured}', flush=True)
+    todo = [i for i in np.flatnonzero(status == 0) if not have[i]]
+    t0 = last_save = time.perf_counter()
+
+    def save_measured():
+        np.savez(measured, margins=margins, log_losses=losses, distances=dists, have=have)
+
+    # spawn, not fork: the parent has started threads (training pool, BLAS), and forking a threaded process can hang
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context('spawn')) as ex:
+        fut = {ex.submit(_measure, (params[i], *data[(items[i][0], items[i][1])], k, d)): i for i in todo}
+        for done, f in enumerate(as_completed(fut), 1):
+            i = fut[f]
+            margins[i], dists[i], losses[i] = f.result()
+            have[i] = True
+            if done % max(1, len(todo)//20) == 0 or done == len(todo):
+                print(f'[F] margins {done}/{len(todo)} runs, {time.perf_counter()-t0:.0f}s', flush=True)
+            if time.perf_counter()-last_save > 300:
+                save_measured()
+                last_save = time.perf_counter()
+    save_measured()
     measure_s = time.perf_counter()-t0
-    radius = np.array([it[1] for it in items])
     gaps = radius[:, None]-margins
     np.savez_compressed(out/'trajectories.npz', checkpoints=cps, params=params, margins=margins, gaps=gaps,
                         distances=dists, log_losses=losses, status=status, stop_steps=stops,
-                        seed=np.array([it[0] for it in items]), radius=radius,
-                        train_output=np.array([it[2] for it in items]),
+                        seed=seeds_a, radius=radius, train_output=modes,
                         optimizer=np.array([optimizer]*len(items)), lr=np.full(len(items), lr),
                         k=k, d=d, n=n, X=np.array([data[(it[0], it[1])][0] for it in items]),
                         y=np.array([data[(it[0], it[1])][1] for it in items]))

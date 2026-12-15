@@ -470,8 +470,9 @@ def analyze_E(d, dB, plt, optimizer='gd'):
     fig.tight_layout()
     save(fig, f'E_rate_vs_radius{tag}')
     plt.close(fig)
-    if .5 in radii:
-        out['r0.5_local_slope'] = plot_E_vs_1_over_t(_radius_subset(d, .5), .5, plt, opt_name, tag)
+    for r in radii:
+        if r < 1:                      # the radii where the gap can fall like 1/t or faster
+            out[f'r{r:g}_local_slope'] = plot_E_vs_1_over_t(_radius_subset(d, r), r, plt, opt_name, tag)
     return out
 
 
@@ -483,6 +484,7 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
     mask = t >= 10
     fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True)
     out = {}
+    top = 1.6
     for i, cohort in enumerate(('he_random', 'theorem_box')):
         ax, bx = axes[i]
         f, tr = pairs(d, cohort)
@@ -498,6 +500,8 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
             sm = np.nanmedian(slope, 0)
             keep = ts >= 10
             bx.plot(ts[keep], sm[keep], color=MODE_COLOR[m], label=MODE_NAME[m])
+            if np.isfinite(sm[keep]).any():
+                top = max(top, float(np.nanmax(sm[keep]))+.2)
             late = ts >= 10**8
             out[f'{cohort}_{["fixed", "trainable"][m]}'] = dict(
                 median_local_slope_1e8_1e9=float(np.nanmedian(slope[:, late])),
@@ -514,9 +518,10 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
         ax.set_title(f'{COHORT_NAME[cohort]} ({len(f)} pairs), r = {r:g}', fontsize=10, color=INK)
         bx.axhline(1, color=INK, ls='--', lw=1.2, label='slope 1 = rate 1/t')
         bx.set_xscale('log')
-        bx.set_ylim(-.2, 1.6)
         bx.set_ylabel('Local slope −d ln(gap)/d ln t')
         bx.set_title('Above the dashed line = faster than 1/t', fontsize=10, color=INK)
+    for bx in axes[:, 1]:
+        bx.set_ylim(-.2, top)
     for ax in axes[1]:
         ax.set_xlabel(f'{opt_name} updates')
     axes[0, 0].legend(loc='lower left', fontsize=8.5)
