@@ -1,7 +1,10 @@
-"""Figures and summary statistics for runs A-D (reads results_*/trajectories.npz).
+"""Figures and summary statistics for runs A-F (reads results_*/trajectories.npz).
 
 Run: python analyze.py   ->  figures/*.png|pdf, summary.json, RESULTS.md
      python analyze.py --e-dir DIR [DIR ...]   run E (data radius r) folders to merge. Default: every results_E*/
+     Run F (wide network) is read from every results_F*/ folder, one per optimizer.
+     Run E and F gap curves come in two statistics: median with interquartile band (no suffix) and geometric mean
+     with +-1/2 std of the log (suffix _meanlog).
      python analyze.py --tex   additionally -> figures/tikz/*.tex (pgfplots) and figures/figures.tex
 Comparisons between fixed and trainable output weights always use matched pairs:
 the same initialisation, both runs completed (loss < 0.5 at step 10,000).
@@ -85,6 +88,32 @@ def band(ax, t, q, color, label, ls='-'):
     mean, half = np.mean(q, 0), .5*np.std(q, 0)
     ax.plot(t, mean, color=color, label=label, ls=ls)
     ax.fill_between(t, mean-half, mean+half, color=color, alpha=.2, lw=0)
+
+
+# Statistic of a positive quantity over runs, drawn on a log axis: the median with the interquartile range, or the
+# mean of the log with +-1/2 std of the log (a geometric mean; runs where the quantity is <= 0 are left out of it).
+STAT_NAME = {'median': 'median, band = interquartile range',
+             'meanlog': 'geometric mean, band = ±½ std of the log'}
+STAT_SUFFIX = {'median': '', 'meanlog': '_meanlog'}
+
+
+def stat_curve(g, stat):
+    """(centre, low, high) over axis 0 of g (runs x checkpoints)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        if stat == 'median':
+            return tuple(np.quantile(g, [.5, .25, .75], axis=0))
+        lg = np.log(np.where(g > 0, g, np.nan))
+        m, s = np.nanmean(lg, 0), .5*np.nanstd(lg, 0)
+        return np.exp(m), np.exp(m-s), np.exp(m+s)
+
+
+def stat_band(ax, t, g, stat, color, label=None, ls='-', lw=1.6, alpha=.13):
+    c, lo, hi = (np.where(v > 0, v, np.nan) for v in stat_curve(g, stat))
+    ax.plot(t, c, color=color, ls=ls, lw=lw, label=label)
+    ax.fill_between(t, lo, hi, color=color, alpha=alpha, lw=0)
+    return c
 
 
 TEX = False      # set by --tex: also write editable pgfplots/TikZ figures (via matplot2tikz)
@@ -416,7 +445,7 @@ def analyze_E(d, dB, plt, optimizer='gd'):
     """Rate vs data radius r (data (-r,-1),(r,1)). Gaps are divided by r, the largest possible margin.
     r = 1 is taken from run B when results_E has no r = 1 runs and the checkpoints match (same seeds, settings)."""
     tag = '' if optimizer == 'gd' else f'_{optimizer}'
-    opt_name = {'gd': 'GD', 'adam': 'Adam', 'adam0': 'Adam (ε = 0)'}.get(optimizer, optimizer)
+    opt_name = OPT_NAME.get(optimizer, optimizer)
     if (optimizer == 'gd' and dB is not None and not np.any(d['radius'] == 1)
             and np.array_equal(dB['checkpoints'], d['checkpoints'])):     # run B is GD: r = 1 for GD only
         dB = {**dB, 'radius': np.ones(len(dB['seed'])), 'optimizer': np.full(len(dB['seed']), 'gd')}
@@ -448,37 +477,41 @@ def analyze_E(d, dB, plt, optimizer='gd'):
     cmap = plt.get_cmap('viridis')
     colors = {r: cmap(.9*i/max(1, len(radii)-1)) for i, r in enumerate(radii)}
     mask = t >= 10
-    fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True)
-    for i, cohort in enumerate(('he_random', 'theorem_box')):
-        for r in radii:
-            dr = _radius_subset(d, r)
-            for j, ids in enumerate(pairs(dr, cohort)):
-                if len(ids):
-                    g = dr['gaps'][ids][:, mask]/r
-                    axes[i, j].plot(t[mask], np.median(g, 0), color=colors[r], lw=2.2 if r == 1 else 1.4,
-                                    ls='--' if r == 1 else '-', label=f'r = {r:g}')
-        for j in range(2):
-            ax = axes[i, j]
-            ax.set_xscale('log'); ax.set_yscale('log')
-            ax.set_title(f'{COHORT_NAME[cohort]}, {MODE_NAME[j].lower()}', fontsize=10, color=INK)
-        axes[i, 0].set_ylabel('Gap / r (median)')
-    for ax in axes[1]:
-        ax.set_xlabel(f'{opt_name} updates')
-    axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
-    fig.text(.45, -.01, f'{opt_name}, η = 0.05. Data (−r, −1), (r, 1); gap = r − min boundary distance. Median over matched pairs. '
-             'Straight line = power law in t; nearly flat = 1/(ln t)^α.', ha='center', fontsize=8.5, color=MUTED)
-    fig.tight_layout()
-    save(fig, f'E_rate_vs_radius{tag}')
-    plt.close(fig)
+    for stat in STAT_NAME:
+        fig, axes = plt.subplots(2, 2, figsize=(10, 7), sharex=True)
+        for i, cohort in enumerate(('he_random', 'theorem_box')):
+            for r in radii:
+                dr = _radius_subset(d, r)
+                for j, ids in enumerate(pairs(dr, cohort)):
+                    if len(ids):
+                        stat_band(axes[i, j], t[mask], dr['gaps'][ids][:, mask]/r, stat, colors[r],
+                                  label=f'r = {r:g}', ls='--' if r == 1 else '-', lw=2.2 if r == 1 else 1.4)
+            for j in range(2):
+                ax = axes[i, j]
+                ax.set_xscale('log'); ax.set_yscale('log')
+                ax.set_title(f'{COHORT_NAME[cohort]}, {MODE_NAME[j].lower()}', fontsize=10, color=INK)
+            axes[i, 0].set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
+        for ax in axes[1]:
+            ax.set_xlabel(f'{opt_name} updates')
+        axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
+        fig.text(.45, -.01, f'{opt_name}, η = 0.05. Data (−r, −1), (r, 1); gap = r − min boundary distance. '
+                 f'Matched pairs: {STAT_NAME[stat]}. Straight line = power law in t; nearly flat = 1/(ln t)^α.',
+                 ha='center', fontsize=8.5, color=MUTED)
+        fig.tight_layout()
+        save(fig, f'E_rate_vs_radius{tag}{STAT_SUFFIX[stat]}')
+        plt.close(fig)
     for r in radii:
         if r < 1:                      # the radii where the gap can fall like 1/t or faster
-            out[f'r{r:g}_local_slope'] = plot_E_vs_1_over_t(_radius_subset(d, r), r, plt, opt_name, tag)
+            for stat in STAT_NAME:
+                res = plot_E_vs_1_over_t(_radius_subset(d, r), r, plt, opt_name, tag, stat=stat)
+            out[f'r{r:g}_local_slope'] = res
     return out
 
 
-def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
+def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5, stat='median'):
     """Gap / r at one radius against a 1/t reference line, and the local slope -d ln(gap)/d ln t.
-    A local slope above 1 means the gap shrinks faster than 1/t."""
+    A local slope above 1 means the gap shrinks faster than 1/t. The left panels show the statistic `stat` with its
+    band; the right panels always show the median local slope."""
     t = d['checkpoints']
     lt = np.log(t[1:])
     mask = t >= 10
@@ -488,10 +521,10 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
     for i, cohort in enumerate(('he_random', 'theorem_box')):
         ax, bx = axes[i]
         f, tr = pairs(d, cohort)
+        centre = {}
         for m, ids in ((0, f), (1, tr)):
             g = d['gaps'][ids]/r
-            med = np.median(g, 0)
-            ax.plot(t[mask], med[mask], color=MODE_COLOR[m], label=MODE_NAME[m])
+            centre[m] = stat_band(ax, t[mask], g[:, mask], stat, MODE_COLOR[m], label=MODE_NAME[m], lw=2)
             # local slope per run over +-half_window checkpoints (about a quarter decade each side), then median
             lg = np.log(np.where(g > 0, g, np.nan))[:, 1:]
             k = half_window
@@ -506,15 +539,14 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
             out[f'{cohort}_{["fixed", "trainable"][m]}'] = dict(
                 median_local_slope_1e8_1e9=float(np.nanmedian(slope[:, late])),
                 frac_runs_slope_above_1_1e8_1e9=float(np.mean(np.nanmedian(slope[:, late], 1) > 1)))
-        # 1/t through the fixed-weight median at t = 1e6
-        j = col(d, 10**6)
-        anchor = np.median(d['gaps'][f, j]/r)
+        # 1/t through the fixed-weight curve at t = 1e6
+        anchor = centre[0][int(np.searchsorted(t[mask], 10**6))]
         ref = anchor*1e6/t[mask]
         ax.plot(t[mask], ref, color=INK, ls='--', lw=1.2, label='1/t (through fixed at t = 10⁶)')
-        lo = min(np.median(d['gaps'][f]/r, 0)[mask].min(), np.median(d['gaps'][tr]/r, 0)[mask].min())
+        lo = np.nanmin(np.r_[centre[0], centre[1]])
         ax.set_ylim(lo/3, 1)
         ax.set_xscale('log'); ax.set_yscale('log')
-        ax.set_ylabel('Gap / r (median)')
+        ax.set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
         ax.set_title(f'{COHORT_NAME[cohort]} ({len(f)} pairs), r = {r:g}', fontsize=10, color=INK)
         bx.axhline(1, color=INK, ls='--', lw=1.2, label='slope 1 = rate 1/t')
         bx.set_xscale('log')
@@ -526,10 +558,132 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5):
         ax.set_xlabel(f'{opt_name} updates')
     axes[0, 0].legend(loc='lower left', fontsize=8.5)
     axes[0, 1].legend(loc='upper left', fontsize=8.5)
-    fig.text(.5, -.01, f'{opt_name}, η = 0.05. Data (−{r:g}, −1), ({r:g}, 1). Left: median over matched pairs. '
+    fig.text(.5, -.01, f'{opt_name}, η = 0.05. Data (−{r:g}, −1), ({r:g}, 1). Left: matched pairs, {STAT_NAME[stat]}. '
              'Right: median over runs of the slope fitted across half a decade.', ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
-    save(fig, f'E_r{r:g}_vs_1_over_t'.replace('.', 'p')+tag)
+    save(fig, f'E_r{r:g}_vs_1_over_t'.replace('.', 'p')+tag+STAT_SUFFIX[stat])
+    plt.close(fig)
+    return out
+
+
+OPT_NAME = {'gd': 'GD', 'adam': 'Adam', 'adam0': 'Adam (ε = 0)'}
+OPT_COLOR = {'gd': BLUE, 'adam': AQUA, 'adam0': ORANGE}
+FAST = 1e-3       # run F: a run is "fast" when gap / r < FAST at the last checkpoint
+
+
+def analyze_F(dirs, plt):
+    """Run F (k = 10 neurons, disk data in R^5, n = 20, first coordinate +-r): gap / r against t per optimizer, the
+    share of fast runs (gap / r < FAST at the end) against r, and fast and slow runs apart where both are common.
+    The hyperplane x_1 = 0 separates with margin r, the largest linear margin for every dataset used."""
+    runs = {}
+    folder = {}
+    for x in dirs:
+        z = dict(np.load(x/'trajectories.npz'))
+        runs[str(z['optimizer'][0])] = z
+        folder[str(z['optimizer'][0])] = x.name
+    order = [o for o in OPT_NAME if o in runs]+[o for o in runs if o not in OPT_NAME]
+    out = {}
+    cmap = plt.get_cmap('viridis')
+    for opt in order:
+        d = runs[opt]
+        t, R, st, mode = d['checkpoints'], d['radius'], d['status'], d['train_output']
+        G = d['gaps']/R[:, None]
+        radii = sorted(set(R.tolist()))
+        colors = {r: cmap(.9*i/max(1, len(radii)-1)) for i, r in enumerate(radii)}
+        T = int(t[-1])
+        decs = [s for s in (10**k for k in range(3, 10)) if s <= T]
+        j8, jT = col(d, T//10), len(t)-1
+        res = dict(folder=folder[opt], steps=T, runs=int(len(R)),
+                   completed=int((st == 0).sum()), nonfinite=int((st == 2).sum()), filter_failed=int((st == 1).sum()))
+        for r in radii:
+            for m in (0, 1):
+                ids = np.flatnonzero((R == r) & (mode == m) & (st == 0))
+                g = G[ids]
+                pos = np.all(g[:, [j8, jT]] > 0, 1)
+                sl = np.log10(g[pos, j8])-np.log10(g[pos, jT])
+                res[f'r{r:g}_{["fixed", "trainable"][m]}'] = dict(
+                    n=int(len(ids)), attempted=int(np.sum((R == r) & (mode == m))),
+                    gap_over_r_median_by_decade={str(s): float(np.median(g[:, col(d, s)])) for s in decs},
+                    frac_fast=float(np.mean(g[:, jT] < FAST)),
+                    frac_margin_above_r=float(np.mean(g[:, jT] < 0)),
+                    log10_slope_last_decade=stats(sl) if len(sl) else None,
+                    median_gap_times_ln_t={str(s): float(np.median(g[:, col(d, s)])*np.log(s)) for s in decs[-3:]})
+        out[opt] = res
+
+        mask = t >= 10
+        for stat in STAT_NAME:
+            fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), sharey=True)
+            lo = 1.
+            for m, ax in enumerate(axes):
+                for r in radii:
+                    ids = np.flatnonzero((R == r) & (mode == m) & (st == 0))
+                    c = stat_band(ax, t[mask], G[ids][:, mask], stat, colors[r], label=f'r = {r:g}',
+                                  ls='--' if r == 1 else '-', lw=2.2 if r == 1 else 1.4)
+                    lo = min(lo, np.nanmin(c))
+                ids = np.flatnonzero((R == 1) & (mode == m) & (st == 0)) if 1 in radii else np.flatnonzero(st == 0)
+                a = stat_curve(G[ids][:, mask], stat)[0][int(np.searchsorted(t[mask], 10**6))]
+                ax.plot(t[mask], a*1e6/t[mask], color=INK, ls='--', lw=1, label='∝ 1/t')
+                ax.plot(t[mask], a*np.log(1e6)/np.log(t[mask]), color=INK, ls=':', lw=1.3, label='∝ 1/ln t')
+                ax.set_xscale('log'); ax.set_yscale('log')
+                ax.set_title(MODE_NAME[m], fontsize=10, color=INK)
+                ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
+            axes[0].set_ylim(max(lo/3, 1e-12), 1)
+            axes[0].set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
+            axes[1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
+            fig.text(.45, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, η = {float(d["lr"][0]):g}: k = {int(d["k"])} neurons, '
+                     f'n = {int(d["n"])} disk points in R^{int(d["d"])}, first coordinate ±r. Completed runs, {STAT_NAME[stat]}. '
+                     'Reference lines through the r = 1 curve at t = 10⁶.', ha='center', fontsize=8.5, color=MUTED)
+            fig.tight_layout()
+            save(fig, f'F_gap_vs_t_{opt}{STAT_SUFFIX[stat]}')
+            plt.close(fig)
+
+        # fast and slow runs apart, where at least one cell has both
+        fr = [v['frac_fast'] for v in res.values() if isinstance(v, dict)]
+        if max(fr) >= .1:
+            fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), sharey=True)
+            lo = FAST
+            for m, ax in enumerate(axes):
+                for r in radii:
+                    ids = np.flatnonzero((R == r) & (mode == m) & (st == 0))
+                    fast = G[ids, jT] < FAST
+                    if fast.any():
+                        lo = min(lo, np.nanmin(np.median(G[ids[fast]][:, mask], 0)))
+                    for sel, ls, word in ((fast, '-', 'fast'), (~fast, '--', 'slow')):
+                        if sel.any():
+                            ax.plot(t[mask], np.where((c := np.median(G[ids[sel]][:, mask], 0)) > 0, c, np.nan),
+                                    color=colors[r], ls=ls, lw=1.5, label=f'r = {r:g}, {word} ({sel.sum()})')
+                ax.set_xscale('log'); ax.set_yscale('log')
+                ax.set_ylim(max(lo/3, 1e-12), 1)
+                ax.axhline(FAST, color=MUTED, lw=.8, ls=':')
+                ax.set_title(MODE_NAME[m], fontsize=10, color=INK)
+                ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
+                ax.legend(loc='lower left', fontsize=6.5, ncol=2)
+            axes[0].set_ylabel('Gap / r (median)')
+            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}. Solid: runs with gap / r < {FAST:g} at t = {T:.0e} '
+                     '(fast); dashed: the rest (slow); run counts in brackets.', ha='center', fontsize=8.5, color=MUTED)
+            fig.tight_layout()
+            save(fig, f'F_fast_slow_{opt}')
+            plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    for opt in order:
+        d = runs[opt]
+        radii = sorted(set(d['radius'].tolist()))
+        for m, (ls, mk) in enumerate((('-', 'o'), ('--', 's'))):
+            ax.plot(range(len(radii)), [100*out[opt][f'r{r:g}_{["fixed", "trainable"][m]}']['frac_fast'] for r in radii],
+                    color=OPT_COLOR.get(opt, INK), ls=ls, marker=mk, ms=5,
+                    label=f'{OPT_NAME.get(opt, opt)}, {MODE_NAME[m].split()[0].lower()}')
+    if 1 in radii:
+        ax.axvline(radii.index(1), color=MUTED, lw=.8, ls=':')
+    ax.set_xticks(range(len(radii)), [f'{r:g}' for r in radii])
+    ax.set_xlabel('Data radius r (evenly spaced, not to scale)')
+    ax.set_ylabel(f'Runs with gap / r < {FAST:g} at the end (%)')
+    ax.set_ylim(-3, 103)
+    ax.legend(fontsize=8, loc='upper right')
+    fig.text(.5, -.03, 'Run F: share of completed runs that reach the max margin to 0.1% within the step budget.',
+             ha='center', fontsize=8.5, color=MUTED)
+    fig.tight_layout()
+    save(fig, 'F_fast_share_vs_radius')
     plt.close(fig)
     return out
 
@@ -564,8 +718,11 @@ def main():
             summary[key] = analyze_E({k: v if k == 'checkpoints' else v[dE['optimizer'] == opt]
                                       for k, v in dE.items()}, dB, plt, opt)
             summary[key]['folders'] = [x.name for x in e_dirs]
+    f_dirs = [x for x in sorted(ROOT.glob('results_F*')) if (x/'trajectories.npz').exists()]
+    if f_dirs:
+        summary['F_wide'] = analyze_F(f_dirs, plt)
     metas = {exp: ROOT/f'results_{exp}'/'meta.json' for exp in 'ABCD'}
-    metas.update({x.name: x/'meta.json' for x in e_dirs})
+    metas.update({x.name: x/'meta.json' for x in e_dirs+f_dirs})
     for exp, m in metas.items():
         if m.exists():
             meta = json.loads(m.read_text())
