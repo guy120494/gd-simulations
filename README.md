@@ -182,9 +182,13 @@ Run E repeats run B with the data moved to ( (-r, -1) ) and ( (r, 1) ). The larg
 
 Run F (`run_wide.py`, kernel `wide_kernel.cpp`) asks the same question for a wide network on high-dimensional data: ( f(x) = \sum_j v_j \mathrm{ReLU}(W_j \cdot x + b_j) ) with ( k = 10 ) neurons on the disk dataset of `wide_network_experiments/disk_dataset.py` (( n = 20 ) points in ( \mathbb{R}^5 )) with the first coordinate moved from ( \pm 1 ) to ( \pm r ). Data and He initialisation per seed are those of `experiment_disks.py` (seeds 42, 43, ...; ( b = 0 ), ( v = (+1, \dots, -1, \dots) ), fixed or trained). The hyperplane ( x_1 = 0 ) has margin ( r ) and gap = ( r - \text{margin} ); this is also the largest linear margin of every dataset used (hard SVM, within 0.5%); a network can in principle do better, so the gap can be negative. The margin is the exact distance from the nearest point to the zero set of ( f ): on each activation region ( f ) is linear and the distance to its zero piece is a projection onto a polyhedron, a least-distance problem solved with scipy's NNLS (Lawson & Hanson, ch. 23) and refined exactly on the active constraints (`quadprog`, used first, looped forever on some regions). Runs whose loss is not below ( 1/n ) at step 10,000 are stopped (for ( n = 2 ) this is run E's filter).
 
+`--spread s` multiplies the other ( d - 1 ) coordinates by ( s ), so they lie in the ball of radius ( s\sqrt{d} ) (( s = 1 ) is the dataset above; the largest linear margin stays ( r ), since scaling those coordinates keeps the two classes' projections on them overlapping). The spread sweep asks whether the switch in the convergence rate is set by ( r ) itself, as for two neurons, or by ( r ) relative to the spread of the data: ( s \in \{0.1, 0.3, 1, 3\} ) and ( r \in \{0.1, 0.2, 0.5, 0.9, 1, 1.1, 2, 5\} ) for each optimizer, in `results_F_<optimizer>_s<s>/` (and `results_F_<optimizer>_extra/` for the radii that ( s = 1 ) lacked).
+
 ```bash
 python run_wide.py F --optimizer gd --radii 0.5 0.9 0.95 1 1.05 2      # results_F_gd (50 seeds, 1e9 steps)
 sbatch run_F.sbatch --optimizer adam --radii 0.5 0.9 0.95 1 1.05 2   # on the cluster
+sbatch run_F.sbatch --optimizer adam0 --spread 0.3 --radii 0.1 0.2 0.5 0.9 1 1.1 2 5   # results_F_adam0_s0.3
+sbatch run_F.sbatch --optimizer adam0 --radii 0.1 0.2 1.1 5 --out results_F_adam0_extra   # s = 1, missing radii
 ```
 
 `python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, a 2-D ray search, and rotation invariance.

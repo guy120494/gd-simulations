@@ -26,7 +26,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 cd "$SLURM_SUBMIT_DIR"
 # Arguments after the script name go to run_wide.py, for example:
 #   sbatch run_F.sbatch --optimizer adam0 --radii 0.5 1 2
-# With no arguments: GD, --radii 0.5 1 2, results in results_F_gd/.
+# With no arguments: GD, --radii 0.5 1 2, results in results_F_gd/. --spread s scales the other coordinates (results_F_<opt>_s<s>/).
 # Resubmitting the same command continues from trained.npz / measured.npz in the output folder.
 ARGS=("$@")
 if [ ${#ARGS[@]} -eq 0 ]; then ARGS=(--radii 0.5 1 2); fi

@@ -3,11 +3,13 @@
 Usage (from this directory):
     python run_wide.py test                                  # self-tests only
     python run_wide.py F --radii 0.5 1 2 --optimizer gd      # the run (default k=10, d=5, n=20, 1e9 steps)
+    python run_wide.py F --radii 0.5 1 2 --spread 0.3        # other coordinates in the ball of radius 0.3*sqrt(d)
 
 Model: f(x) = sum_j v_j ReLU(W_j . x + b_j), k neurons, x in R^d, mean exponential loss, full-batch training in float64
 (compiled kernel wide_kernel.cpp). Output weights fixed at v = (+1,...,+1,-1,...,-1) (mode 0) or trained (mode 1).
 Data: the disk dataset of wide_network_experiments/disk_dataset.py (n points, half per class, first coordinate +-1, the
-other d-1 coordinates uniform in the ball of radius sqrt(d)) with the first coordinate moved to +-r. The hyperplane
+other d-1 coordinates uniform in the ball of radius sqrt(d)) with the first coordinate moved to +-r and the other
+coordinates multiplied by --spread s (ball of radius s*sqrt(d); s = 1 is the original dataset). The hyperplane
 x_1 = 0 separates the classes with margin r; gap = r - margin, where margin is the exact distance from the nearest data
 point to the zero set {f = 0} (0 if a point is misclassified).
 Initialisation and data per seed as in wide_network_experiments/experiment_disks.py: data from seed s, He weights
@@ -37,10 +39,11 @@ DEFAULT_SEEDS = list(range(42, 42+50))       # experiment_disks uses seed 42 + r
 
 
 # ----------------------------------------------------------------------------- data, model
-def disk_data(seed, n, d, r):
+def disk_data(seed, n, d, r, spread=1.):
     X, y = create_disk_dataset(n, d, seed=seed)
     X = X.copy()
     X[:, 0] *= r
+    X[:, 1:] *= spread
     return X, y
 
 
@@ -386,12 +389,12 @@ def _measure(args):
     return margins, dists, losses
 
 
-def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, steps, out):
+def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, steps, out, spread=1.):
     out = Path(out)
     out.mkdir(exist_ok=True)
     cps = make_checkpoints(steps)
     items = [(s, float(r), mode) for r in radii for s in seeds for mode in (0, 1)]
-    data = {(s, r): disk_data(s, n, d, r) for s, r, _ in items}
+    data = {(s, r): disk_data(s, n, d, r, spread) for s, r, _ in items}
     P = k*(d+2)
     seeds_a = np.array([it[0] for it in items])
     radius = np.array([it[1] for it in items])
@@ -402,7 +405,7 @@ def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, ste
         same = (np.array_equal(z['checkpoints'], cps) and np.array_equal(z['seed'], seeds_a)
                 and np.array_equal(z['radius'], radius) and np.array_equal(z['train_output'], modes)
                 and str(z['optimizer']) == optimizer and float(z['lr']) == lr and int(z['k']) == k
-                and int(z['d']) == d and int(z['n']) == n)
+                and int(z['d']) == d and int(z['n']) == n and (float(z['spread']) if 'spread' in z.files else 1.) == spread)
         if not same:
             raise SystemExit(f'{trained} is from a different configuration; use another --out')
         params, status, stops, train_s = z['params'], z['status'], z['stop_steps'], float(z['train_seconds'])
@@ -411,7 +414,8 @@ def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, ste
         params = np.full((len(items), len(cps), P), np.nan)
         status = np.zeros(len(items), dtype=np.int32)
         stops = np.zeros(len(items), dtype=np.int64)
-        print(f'[F] {len(items)} runs: k={k} d={d} n={n} {optimizer} lr={lr}, {steps:.0e} steps, {len(cps)} checkpoints',
+        print(f'[F] {len(items)} runs: k={k} d={d} n={n} spread={spread:g} {optimizer} lr={lr}, {steps:.0e} steps, '
+              f'{len(cps)} checkpoints',
               flush=True)
         t0 = time.perf_counter()
         with ThreadPoolExecutor(workers) as ex:
@@ -424,7 +428,8 @@ def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, ste
                     print(f'[F] {done}/{len(items)} runs, {time.perf_counter()-t0:.0f}s', flush=True)
         train_s = time.perf_counter()-t0
         np.savez(trained, checkpoints=cps, params=params, status=status, stop_steps=stops, seed=seeds_a,
-                 radius=radius, train_output=modes, optimizer=optimizer, lr=lr, k=k, d=d, n=n, train_seconds=train_s)
+                 radius=radius, train_output=modes, optimizer=optimizer, lr=lr, k=k, d=d, n=n, spread=spread,
+                 train_seconds=train_s)
         print(f'[F] training saved to {trained}', flush=True)
 
     # Margins: one task per run; finished runs are saved every few minutes and skipped on a restart.
@@ -462,7 +467,7 @@ def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, ste
                         distances=dists, log_losses=losses, status=status, stop_steps=stops,
                         seed=seeds_a, radius=radius, train_output=modes,
                         optimizer=np.array([optimizer]*len(items)), lr=np.full(len(items), lr),
-                        k=k, d=d, n=n, X=np.array([data[(it[0], it[1])][0] for it in items]),
+                        k=k, d=d, n=n, spread=spread, X=np.array([data[(it[0], it[1])][0] for it in items]),
                         y=np.array([data[(it[0], it[1])][1] for it in items]))
     decs = [t for t in DECADES if 1000 <= t <= steps]
     idx = {t: int(np.searchsorted(cps, t)) for t in decs}
@@ -473,7 +478,7 @@ def run_F(kernel, cmd, tests, workers, k, d, n, radii, seeds, optimizer, lr, ste
         for i, (s, r, mode) in enumerate(items):
             w.writerow([i, s, r, mode, optimizer, int(status[i]), int(stops[i]), losses[i, -1], margins[i, -1],
                         *[gaps[i, idx[t]] for t in decs]])
-    meta = dict(experiment='F', k=k, d=d, n=n, radii=list(radii), seeds=list(seeds), optimizer=optimizer, lr=lr,
+    meta = dict(experiment='F', k=k, d=d, n=n, spread=spread, radii=list(radii), seeds=list(seeds), optimizer=optimizer, lr=lr,
                 adam=({**ADAM, 'eps': 0.} if optimizer == 'adam0' else ADAM) if optimizer != 'gd' else None,
                 steps=steps, runs=len(items), completed=int((status == 0).sum()),
                 filter_failed=int((status == 1).sum()), nonfinite=int((status == 2).sum()),
@@ -494,11 +499,14 @@ def main():
     ap.add_argument('--d', type=int, default=5, help='input dimension. Default 5')
     ap.add_argument('--n', type=int, default=20, help='number of data points. Default 20')
     ap.add_argument('--radii', type=float, nargs='+', default=[.5, 1., 2.], help='first coordinate of the data is +-r')
+    ap.add_argument('--spread', type=float, default=1.,
+                    help='the other d-1 coordinates lie in the ball of radius spread*sqrt(d). Default 1')
     ap.add_argument('--seeds', type=int, default=len(DEFAULT_SEEDS), help='number of seeds 42, 43, ... Default 50')
     ap.add_argument('--optimizer', choices=sorted(OPTIMIZERS), default='gd')
     ap.add_argument('--lr', type=float, default=.05)
     ap.add_argument('--steps', type=float, default=1e9)
-    ap.add_argument('--out', default=None, help='output directory. Default: results_F_<optimizer>')
+    ap.add_argument('--out', default=None, help='output directory. Default: results_F_<optimizer>, '
+                    'with _s<spread> appended when spread is not 1')
     args = ap.parse_args()
     kernel, cmd = build_wide_kernel()
     tests = self_test(kernel)
@@ -506,7 +514,8 @@ def main():
     if args.exp == 'F':
         run_F(kernel, cmd, tests, args.workers, args.k, args.d, args.n, args.radii,
               list(range(42, 42+args.seeds)), args.optimizer, args.lr, int(args.steps),
-              args.out or ROOT/f'results_F_{args.optimizer}')
+              args.out or ROOT/(f'results_F_{args.optimizer}'+(f'_s{args.spread:g}' if args.spread != 1 else '')),
+              args.spread)
 
 
 if __name__ == '__main__':
