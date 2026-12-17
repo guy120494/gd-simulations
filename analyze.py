@@ -2,7 +2,7 @@
 
 Run: python analyze.py   ->  figures/*.png|pdf, summary.json, RESULTS.md
      python analyze.py --e-dir DIR [DIR ...]   run E (data radius r) folders to merge. Default: every results_E*/
-     Run F (wide network) is read from every results_F*/ folder, one per optimizer.
+     Run F (wide network) is read from every results_F*/ folder; folders with the same optimizer and spread are merged.
      Run E and F gap curves come in two statistics: median with interquartile band (no suffix) and geometric mean
      with +-1/2 std of the log (suffix _meanlog).
      python analyze.py --tex   additionally -> figures/tikz/*.tex (pgfplots) and figures/figures.tex
@@ -575,17 +575,30 @@ def analyze_F(dirs, plt):
     """Run F (k = 10 neurons, disk data in R^5, n = 20, first coordinate +-r): gap / r against t per optimizer, the
     share of fast runs (gap / r < FAST at the end) against r, and fast and slow runs apart where both are common.
     The hyperplane x_1 = 0 separates with margin r, the largest linear margin for every dataset used."""
-    runs = {}
-    folder = {}
+    groups = {}           # (optimizer, spread) -> folders; folders of one key (other radii) are merged run by run
     for x in dirs:
         z = dict(np.load(x/'trajectories.npz'))
-        runs[str(z['optimizer'][0])] = z
-        folder[str(z['optimizer'][0])] = x.name
-    order = [o for o in OPT_NAME if o in runs]+[o for o in runs if o not in OPT_NAME]
+        key = (str(z['optimizer'][0]), float(z['spread']) if 'spread' in z else 1.)
+        groups.setdefault(key, []).append((x.name, z))
+    runs, folder = {}, {}
+    for key, lst in groups.items():
+        z0 = lst[0][1]
+        nr = len(z0['radius'])
+        for _, z in lst[1:]:
+            if not np.array_equal(z['checkpoints'], z0['checkpoints']):
+                raise SystemExit(f'run F folders {[n for n, _ in lst]} have different checkpoints')
+        runs[key] = {k: (np.concatenate([z[k] for _, z in lst]) if k != 'checkpoints' and np.ndim(v) and len(v) == nr
+                         else v) for k, v in z0.items()}
+        folder[key] = [n for n, _ in lst]
+    rank = {o: i for i, o in enumerate(OPT_NAME)}
+    order = sorted(runs, key=lambda k: (rank.get(k[0], len(rank)), k[0], k[1]))
     out = {}
+    cells = {}
     cmap = plt.get_cmap('viridis')
-    for opt in order:
-        d = runs[opt]
+    for key in order:
+        opt, sp = key
+        tag = '' if sp == 1 else f'_s{sp:g}'
+        d = runs[key]
         t, R, st, mode = d['checkpoints'], d['radius'], d['status'], d['train_output']
         G = d['gaps']/R[:, None]
         radii = sorted(set(R.tolist()))
@@ -593,7 +606,7 @@ def analyze_F(dirs, plt):
         T = int(t[-1])
         decs = [s for s in (10**k for k in range(3, 10)) if s <= T]
         j8, jT = col(d, T//10), len(t)-1
-        res = dict(folder=folder[opt], steps=T, runs=int(len(R)),
+        res = dict(folders=folder[key], spread=sp, steps=T, runs=int(len(R)),
                    completed=int((st == 0).sum()), nonfinite=int((st == 2).sum()), filter_failed=int((st == 1).sum()))
         for r in radii:
             for m in (0, 1):
@@ -608,10 +621,11 @@ def analyze_F(dirs, plt):
                     frac_margin_above_r=float(np.mean(g[:, jT] < 0)),
                     log10_slope_last_decade=stats(sl) if len(sl) else None,
                     median_gap_times_ln_t={str(s): float(np.median(g[:, col(d, s)])*np.log(s)) for s in decs[-3:]})
-        out[opt] = res
+        out[opt+tag] = res
+        cells[key] = (res, radii, int(d['d']))
 
         mask = t >= 10
-        for stat in STAT_NAME:
+        for stat in (STAT_NAME if sp == 1 else ['median']):
             fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), sharey=True)
             lo = 1.
             for m, ax in enumerate(axes):
@@ -621,7 +635,7 @@ def analyze_F(dirs, plt):
                                   ls='--' if r == 1 else '-', lw=2.2 if r == 1 else 1.4)
                     lo = min(lo, np.nanmin(c))
                 ids = np.flatnonzero((R == 1) & (mode == m) & (st == 0)) if 1 in radii else np.flatnonzero(st == 0)
-                a = stat_curve(G[ids][:, mask], stat)[0][int(np.searchsorted(t[mask], 10**6))]
+                a = stat_curve(G[ids][:, mask], stat)[0][min(int(np.searchsorted(t[mask], 10**6)), mask.sum()-1)]
                 ax.plot(t[mask], a*1e6/t[mask], color=INK, ls='--', lw=1, label='∝ 1/t')
                 ax.plot(t[mask], a*np.log(1e6)/np.log(t[mask]), color=INK, ls=':', lw=1.3, label='∝ 1/ln t')
                 ax.set_xscale('log'); ax.set_yscale('log')
@@ -631,10 +645,11 @@ def analyze_F(dirs, plt):
             axes[0].set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
             axes[1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
             fig.text(.45, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, η = {float(d["lr"][0]):g}: k = {int(d["k"])} neurons, '
-                     f'n = {int(d["n"])} disk points in R^{int(d["d"])}, first coordinate ±r. Completed runs, {STAT_NAME[stat]}. '
+                     f'n = {int(d["n"])} disk points in R^{int(d["d"])}, first coordinate ±r, the others in the ball of radius '
+                     f'{sp:g}·√{int(d["d"])}. Completed runs, {STAT_NAME[stat]}. '
                      'Reference lines through the r = 1 curve at t = 10⁶.', ha='center', fontsize=8.5, color=MUTED)
             fig.tight_layout()
-            save(fig, f'F_gap_vs_t_{opt}{STAT_SUFFIX[stat]}')
+            save(fig, f'F_gap_vs_t_{opt}{tag}{STAT_SUFFIX[stat]}')
             plt.close(fig)
 
         # fast and slow runs apart, where at least one cell has both
@@ -659,16 +674,17 @@ def analyze_F(dirs, plt):
                 ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
                 ax.legend(loc='lower left', fontsize=6.5, ncol=2)
             axes[0].set_ylabel('Gap / r (median)')
-            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}. Solid: runs with gap / r < {FAST:g} at t = {T:.0e} '
+            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, spread {sp:g}. Solid: runs with gap / r < {FAST:g} at t = {T:.0e} '
                      '(fast); dashed: the rest (slow); run counts in brackets.', ha='center', fontsize=8.5, color=MUTED)
             fig.tight_layout()
-            save(fig, f'F_fast_slow_{opt}')
+            save(fig, f'F_fast_slow_{opt}{tag}')
             plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(6.4, 4.2))
-    for opt in order:
-        d = runs[opt]
-        radii = sorted(set(d['radius'].tolist()))
+    for opt, sp in order:
+        if sp != 1:
+            continue
+        radii = cells[(opt, sp)][1]
         for m, (ls, mk) in enumerate((('-', 'o'), ('--', 's'))):
             ax.plot(range(len(radii)), [100*out[opt][f'r{r:g}_{["fixed", "trainable"][m]}']['frac_fast'] for r in radii],
                     color=OPT_COLOR.get(opt, INK), ls=ls, marker=mk, ms=5,
@@ -685,6 +701,50 @@ def analyze_F(dirs, plt):
     fig.tight_layout()
     save(fig, 'F_fast_share_vs_radius')
     plt.close(fig)
+
+    # spread sweep: does the switch follow r, or r relative to the radius s*sqrt(d) of the other coordinates?
+    spreads = sorted({sp for _, sp in order})
+    opts = [o for o in dict.fromkeys(o for o, _ in order) if sum(k[0] == o for k in order) > 1]
+    if opts:
+        scol = {sp: cmap(.85*i/max(1, len(spreads)-1)) for i, sp in enumerate(spreads)}
+        metrics = (('fast_share', f'gap / r < {FAST:g} at the end (%)', lambda v: 100*v['frac_fast']),
+                   ('exponent', 'local exponent, last decade (median)',
+                    lambda v: v['log10_slope_last_decade']['median'] if v['log10_slope_last_decade'] else np.nan))
+        for name, ylabel, fn in metrics:
+            fig, axes = plt.subplots(len(opts), 4, figsize=(15, 3.1*len(opts)+.6), squeeze=False, sharex='col',
+                                     sharey='row')
+            for i, o in enumerate(opts):
+                for sp in spreads:
+                    if (o, sp) not in cells:
+                        continue
+                    res, radii, dd = cells[(o, sp)]
+                    for m in (0, 1):
+                        y = [fn(res[f'r{r:g}_{["fixed", "trainable"][m]}']) for r in radii]
+                        for j, x in enumerate((np.array(radii), np.array(radii)/(sp*np.sqrt(dd)))):
+                            axes[i, 2*m+j].plot(x, y, color=scol[sp], marker='o', ms=4, lw=1.4, label=f's = {sp:g}')
+                for c, ax in enumerate(axes[i]):
+                    ax.set_xscale('log')
+                    ax.axvline(1, color=MUTED, lw=.8, ls=':')
+                    if name == 'exponent':
+                        ax.axhline(1, color=INK, lw=.8, ls='--')
+                        ax.axhline(1/np.log(10**8.5), color=INK, lw=.8, ls=':')
+                    if i == 0:
+                        ax.set_title(f'{MODE_NAME[c//2]}, against {"r" if c % 2 == 0 else "r / (s√d)"}',
+                                     fontsize=9.5, color=INK)
+                    if i == len(opts)-1:
+                        ax.set_xlabel('r' if c % 2 == 0 else 'r / (s√d)')
+                axes[i, 0].set_ylabel(f'{OPT_NAME.get(o, o)}\n{ylabel}', fontsize=9)
+                if name == 'fast_share':
+                    axes[i, 0].set_ylim(-3, 103)
+            axes[0, -1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5, title='spread')
+            fig.text(.5, -.01, 'Run F spread sweep: the other d − 1 coordinates lie in the ball of radius s·√d '
+                     '(s = 1 is the original data). '+('Dashed: exponent 1 (1/t); dotted: 1/ln t at t ≈ 3·10⁸. '
+                                                     if name == 'exponent' else '')+
+                     'A switch set by r lines up in the first column of each pair, one set by r / (s√d) in the second.',
+                     ha='center', fontsize=8.5, color=MUTED)
+            fig.tight_layout()
+            save(fig, f'F_spread_{name}')
+            plt.close(fig)
     return out
 
 
