@@ -191,7 +191,13 @@ sbatch run_F.sbatch --optimizer adam0 --spread 0.3 --radii 0.1 0.2 0.5 0.9 1 1.1
 sbatch run_F.sbatch --optimizer adam0 --radii 0.1 0.2 1.1 5 --out results_F_adam0_extra   # s = 1, missing radii
 ```
 
-`python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, a 2-D ray search, and rotation invariance.
+The width sweep runs the same script on run E's data, the two points ( (\pm r, \pm 1) ) in 1D (`--d 1 --n 2`), with ( k \in \{2, 3, 4, 10, 100\} ) neurons and the radii of run E, in `results_W_k<k>_<optimizer>/`. It asks whether the switch at ( r = 1 ) of the two-neuron network survives width alone, with the data unchanged; the largest margin of any classifier is ( r ) at every ( k ). For ( d = 1 ) the margin is found from the kinks ( -b_j / w_j ): ( f ) is linear between consecutive kinks, so the zero set is each piece's zero or the whole piece where ( f = 0 ) (tested against the pattern enumeration). Seeds per ( k ) (400, 300, 200, 100, 100) give about 100 runs per cell that pass the loss filter, which only about a quarter of the two-neuron initialisations do.
+
+```bash
+sbatch -c 32 run_F.sbatch --optimizer gd --k 4 --d 1 --n 2 --seeds 200 --radii 0.5 0.9 0.95 1 1.05 2 --out results_W_k4_gd
+```
+
+`python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, the 1-D kink path against the pattern enumeration, a 2-D ray search, and rotation invariance.
 
 ---
 

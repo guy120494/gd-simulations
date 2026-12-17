@@ -138,7 +138,47 @@ def polyhedron_distance(x, G, h, a=None, c=None):
 
 
 def zero_set_distances(theta, X, k, d):
-    """Exact distance from each row of X to {x : f(x) = 0}.
+    """Exact distance from each row of X to {x : f(x) = 0}: by the kinks for d = 1, else by activation patterns."""
+    return zero_set_distances_1d(theta, X, k) if d == 1 else zero_set_distances_enum(theta, X, k, d)
+
+
+def zero_set_distances_1d(theta, X, k):
+    """d = 1: f is linear between consecutive kinks -b_j/w_j, so the zero set is the union over the pieces of the
+    zero of the piece, or the whole piece where f is identically 0. O(k log k) instead of 2^k patterns; tested
+    against zero_set_distances_enum."""
+    W, b, v = unpack(theta, k, 1)
+    w = W[:, 0]
+    nz = w != 0
+    kinks = np.unique(-b[nz]/w[nz])
+    lo, hi = np.r_[-np.inf, kinks], np.r_[kinks, np.inf]
+    if len(kinks):
+        probe = np.where(np.isfinite(lo) & np.isfinite(hi), (lo+hi)/2, np.where(np.isfinite(lo), lo+1, hi-1))
+    else:
+        probe = np.zeros(1)
+    act = (np.outer(probe, w)+b) > 0                                            # neurons on, per piece
+    a, c = act@(v*w), act@(v*b)                                                 # f = a x + c on the piece
+    scale = act@(np.abs(v)*(np.abs(w)+np.abs(b)))+1e-300
+    flat = np.abs(a) <= 1e-13*scale
+    zero = flat & (np.abs(c) <= 1e-13*scale)
+    x = X[:, 0]
+    out = np.full(len(x), np.inf)
+    for q in range(len(lo)):
+        if zero[q]:
+            dist = np.maximum(0., np.maximum(lo[q]-x, x-hi[q]))
+        elif not flat[q]:
+            z0 = -c[q]/a[q]
+            tol = 1e-12*(1+abs(z0))
+            if not lo[q]-tol <= z0 <= hi[q]+tol:
+                continue
+            dist = np.abs(x-z0)
+        else:
+            continue
+        out = np.minimum(out, dist)
+    return out
+
+
+def zero_set_distances_enum(theta, X, k, d):
+    """Exact distance from each row of X to {x : f(x) = 0}, for any d.
 
     f is linear on each activation region R_s = {x : W_j x + b_j >= 0 if s_j else <= 0}, f = a_s.x + c_s with
     a_s = W^T (v*s), c_s = b.(v*s). The zero set is the union over s of {a_s.x + c_s = 0} within R_s, together with the
@@ -321,6 +361,26 @@ def distance_test(rng):
         cnt += 1
     assert worst < 1e-12, worst
     res.update(distance_vs_1d_margin_max_abs_error=worst, distance_vs_1d_margin_cases=cnt)
+    # d = 1: the kink path against the pattern enumeration, k = 2..8, with dead neurons, w = 0 and f = 0 pieces
+    worst, cnt = 0., 0
+    for trial in range(400):
+        k = 2+trial % 7
+        th = rng.normal(size=3*k)
+        if trial % 4 == 1:
+            th[k:2*k] = -np.abs(th[k:2*k])-1.               # every neuron off around 0: a piece with f = 0
+        if trial % 4 == 2:
+            th[rng.integers(k)] = 0.                         # a neuron with w = 0
+        if trial % 4 == 3:
+            th[1] = th[0]; th[k+1] = th[k]                   # two neurons with the same kink
+        X = rng.normal(scale=2, size=(4, 1))
+        d1, de = zero_set_distances_1d(th, X, k), zero_set_distances_enum(th, X, k, 1)
+        fin = np.isfinite(de)
+        assert np.array_equal(fin, np.isfinite(d1)), (trial, d1, de)
+        if fin.any():
+            worst = max(worst, float(np.max(abs(d1[fin]-de[fin])/(1+de[fin]))))
+        cnt += int(fin.sum())
+    assert worst < 1e-10, worst
+    res.update(distance_1d_kinks_vs_patterns_max_relative_error=worst, distance_1d_kinks_vs_patterns_points=cnt)
     # d = 2: brute force along 5000 rays from each point (an upper bound that is close for many rays)
     worst, cnt = 0., 0
     for trial in range(15):
