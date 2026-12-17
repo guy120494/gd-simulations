@@ -197,6 +197,11 @@ The width sweep runs the same script on run E's data, the two points ( (\pm r, \
 sbatch -c 32 run_F.sbatch --optimizer gd --k 4 --d 1 --n 2 --seeds 200 --radii 0.5 0.9 0.95 1 1.05 2 --out results_W_k4_gd
 ```
 
+`python analyze.py --only W` analyses every `results_W*/` folder (or the folders given with `--w-dir`) and replaces only the width-sweep entry `W_width` of `summary.json`. A run is fast when its gap / r falls by at least one decade over the last two decades of steps (a mean local exponent of 1/2 or more; ( 1/\ln t ) gives about 0.1), or ends below ( 10^{-10} ). A threshold on the gap alone misclassifies two kinds of run: slow runs whose constant is small, and runs at the intermediate rate that trainable output weights reach at ( r = 0.5 ), with exponent about 0.25 for two neurons too. An opposite pair is a point and a neuron whose output weight votes against the point's label, ( \operatorname{sign}(v_j) y_i < 0 ). The pattern counts as open when an opposite pair changes sign in the last decade and no opposite pair stays active through it. Sign changes are only seen at the checkpoints. Figures:
+
+- `W_gap_vs_t_<optimizer>`: gap / r against t, one row per width.
+- `W_fast_share`, `W_exponent` and `W_pattern`: against r, one line per width. `W_pattern` shows the open-pattern share and the fast share.
+
 `python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, the 1-D kink path against the pattern enumeration, a 2-D ray search, and rotation invariance.
 
 ---

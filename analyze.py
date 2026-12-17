@@ -3,6 +3,7 @@
 Run: python analyze.py   ->  figures/*.png|pdf, summary.json, RESULTS.md
      python analyze.py --e-dir DIR [DIR ...]   run E (data radius r) folders to merge. Default: every results_E*/
      Run F (wide network) is read from every results_F*/ folder; folders with the same optimizer and spread are merged.
+     The width sweep is read from every results_W*/ folder (one per optimizer and k); --only W analyses it alone.
      Run E and F gap curves come in two statistics: median with interquartile band (no suffix) and geometric mean
      with +-1/2 std of the log (suffix _meanlog).
      python analyze.py --tex   additionally -> figures/tikz/*.tex (pgfplots) and figures/figures.tex
@@ -748,6 +749,191 @@ def analyze_F(dirs, plt):
     return out
 
 
+# ----------------------------------------------------------------------------- W (width sweep)
+TAU = 1e-4        # a preactivation is pinned at the kink when |W_j x_i + b_j| < TAU (|W_j| |x_i| + |b_j|)
+W_FAST_DROP = 1.  # width sweep: fast = gap / r falls by this many decades over the last two decades of steps,
+W_FLOOR = 1e-10   # or ends below this (rounding)
+
+
+def pattern_flags(d):
+    """Activation pattern of the opposite pairs, per run. A pair (point i, neuron j) is opposite when the neuron's
+    output weight votes against the point's label, sign(v_j) y_i < 0 (the paper's C_i). Returns per run: the number
+    of opposite pairs pinned at the kink at the last checkpoint, the number whose sign changes between checkpoints of
+    the last decade (0 = frozen, as for r >= 1 in the two-neuron theory), and the number active (above TAU) at every
+    checkpoint of the last decade: a neuron that stays on for a point of the other label."""
+    t, k, dd = d['checkpoints'], int(d['k']), int(d['d'])
+    last = np.flatnonzero(t >= t[-1]/10)
+    p = d['params'][:, last]                                         # (runs, checkpoints, k (d + 2))
+    W = p[..., :k*dd].reshape(*p.shape[:2], k, dd)
+    b = p[..., k*dd:k*dd+k]
+    v = p[:, -1, k*dd+k:]
+    X, y = d['X'], d['y']
+    pre = np.einsum('rnd,rckd->rcnk', X, W)+b[:, :, None, :]
+    scale = (np.linalg.norm(X, axis=-1)[:, None, :, None]*np.linalg.norm(W, axis=-1)[:, :, None, :]
+             + np.abs(b)[:, :, None, :])
+    opp = np.sign(v)[:, None, :]*y[:, :, None] < 0                   # (runs, n, k)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        pinned = (np.abs(pre[:, -1])/np.maximum(scale[:, -1], 1e-300) < TAU) & opp
+        on = np.all(pre/np.maximum(scale, 1e-300) > TAU, axis=1) & opp
+    sg = pre > 0
+    flips = np.any(sg[:, 1:] != sg[:, :-1], axis=1) & opp
+    return pinned.sum((1, 2)), flips.sum((1, 2)), on.sum((1, 2))
+
+
+def analyze_W(dirs, plt):
+    """Width sweep: run E's data (points (-r, -1), (r, 1) in 1D) with k neurons. Per optimizer, k, r and output-weight
+    mode: the share of fast runs, the local exponent over the last decade, and the activation pattern of the opposite
+    pairs. The two-neuron theory predicts fast runs with a moving pattern for r < 1 and a frozen pattern with
+    gap ~ 1/ln t for r >= 1.
+    Fast is decided by the rate, not by a threshold on the gap: the gap / r falls by at least W_FAST_DROP decades over
+    the last two decades of steps (a mean local exponent of 1/2 or more; 1/ln t gives about 0.1), or ends below
+    W_FLOOR, where rounding makes the exponent meaningless. A threshold such as gap / r < FAST counts runs that are
+    slow with a small constant, and the intermediate rate of trainable output weights at r = 0.5 (exponent about
+    0.25 in run E too), as fast. The pattern is open when an opposite pair changes sign in the last decade and no
+    opposite pair stays active through it."""
+    runs = {}
+    for x in dirs:
+        z = dict(np.load(x/'trajectories.npz'))
+        key = (str(z['optimizer'][0]), int(z['k']))
+        if key in runs:
+            raise SystemExit(f'two width-sweep folders for optimizer {key[0]}, k = {key[1]}: '
+                             f'{runs[key][0]} and {x.name}; pass one of them with --w-dir')
+        runs[key] = (x.name, z)
+    rank = {o: i for i, o in enumerate(OPT_NAME)}
+    order = sorted(runs, key=lambda q: (rank.get(q[0], len(rank)), q[0], q[1]))
+    opts = list(dict.fromkeys(o for o, _ in order))
+    ks = sorted({k for _, k in order})
+    cmap = plt.get_cmap('viridis')
+    kcol = {k: cmap(.85*i/max(1, len(ks)-1)) for i, k in enumerate(ks)}
+    out, cells = {}, {}
+    for key in order:
+        name, d = runs[key]
+        opt, k = key
+        t, R, st, mode = d['checkpoints'], d['radius'], d['status'], d['train_output']
+        G = d['gaps']/R[:, None]
+        T = int(t[-1])
+        decs = [s for s in (10**e for e in range(3, 10)) if s <= T]
+        j7, j8, jT = col(d, T//100), col(d, T//10), len(t)-1
+        pinned, flips, on = pattern_flags(d)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            fast_all = (np.log10(G[:, j7])-np.log10(G[:, jT]) >= W_FAST_DROP) | (G[:, jT] < W_FLOOR)
+        radii = sorted(set(R.tolist()))
+        res = dict(folder=name, k=k, steps=T, runs=int(len(R)), completed=int((st == 0).sum()),
+                   filter_failed=int((st == 1).sum()), nonfinite=int((st == 2).sum()))
+        for r in radii:
+            for m in (0, 1):
+                ids = np.flatnonzero((R == r) & (mode == m) & (st == 0))
+                g = G[ids]
+                fast = fast_all[ids]
+                moving = flips[ids] > 0
+                active = on[ids] > 0
+                open_ = moving & ~active
+                pos = np.all(g[:, [j8, jT]] > 0, 1)
+                sl = np.log10(g[pos, j8])-np.log10(g[pos, jT])
+                sl_slow = np.log10(g[pos & ~fast, j8])-np.log10(g[pos & ~fast, jT])
+
+                def share(a, sel):
+                    return float(np.mean(a[sel])) if sel.any() else None
+                res[f'r{r:g}_{["fixed", "trainable"][m]}'] = dict(
+                    n=int(len(ids)), attempted=int(np.sum((R == r) & (mode == m))),
+                    frac_fast=float(np.mean(fast)) if len(ids) else np.nan,
+                    frac_below_FAST=float(np.mean(g[:, jT] < FAST)) if len(ids) else np.nan,
+                    gap_over_r_median_by_decade={str(s): float(np.median(g[:, col(d, s)])) for s in decs},
+                    log10_slope_last_decade=stats(sl) if len(sl) else None,
+                    log10_slope_last_decade_slow=stats(sl_slow) if len(sl_slow) else None,
+                    frac_pinned_opposite=share(pinned[ids] > 0, np.ones(len(ids), bool)),
+                    frac_moving=share(moving, np.ones(len(ids), bool)),
+                    frac_opposite_active=share(active, np.ones(len(ids), bool)),
+                    frac_open=share(open_, np.ones(len(ids), bool)),
+                    frac_open_among_fast=share(open_, fast), frac_open_among_slow=share(open_, ~fast),
+                    frac_fast_among_open=share(fast, open_), frac_fast_among_not_open=share(fast, ~open_))
+        out[f'{opt}_k{k}'] = res
+        cells[key] = (res, radii)
+
+    # gap / r against t: one figure per optimizer, a row per width
+    for opt in opts:
+        kk = [k for o, k in order if o == opt]
+        fig, axes = plt.subplots(len(kk), 2, figsize=(11, 3.3*len(kk)+.5), squeeze=False, sharey=True)
+        for i, k in enumerate(kk):
+            d = runs[(opt, k)][1]
+            t, R, st, mode = d['checkpoints'], d['radius'], d['status'], d['train_output']
+            G = d['gaps']/R[:, None]
+            radii = cells[(opt, k)][1]
+            colors = {r: cmap(.9*q/max(1, len(radii)-1)) for q, r in enumerate(radii)}
+            mask = t >= 10
+            for m, ax in enumerate(axes[i]):
+                for r in radii:
+                    ids = np.flatnonzero((R == r) & (mode == m) & (st == 0))
+                    if len(ids):
+                        stat_band(ax, t[mask], G[ids][:, mask], 'median', colors[r], label=f'r = {r:g}',
+                                  ls='--' if r == 1 else '-', lw=2.2 if r == 1 else 1.4)
+                ids = np.flatnonzero((R == 1) & (mode == m) & (st == 0)) if 1 in radii else np.flatnonzero(st == 0)
+                if len(ids):
+                    a = stat_curve(G[ids][:, mask], 'median')[0][min(int(np.searchsorted(t[mask], 10**6)),
+                                                                     mask.sum()-1)]
+                    ax.plot(t[mask], a*1e6/t[mask], color=INK, ls='--', lw=1, label='∝ 1/t')
+                    ax.plot(t[mask], a*np.log(1e6)/np.log(t[mask]), color=INK, ls=':', lw=1.3, label='∝ 1/ln t')
+                ax.set_xscale('log'); ax.set_yscale('log')
+                ax.set_ylim(1e-12, 1)
+                ax.set_title(f'k = {k}, {MODE_NAME[m].lower()}', fontsize=10, color=INK)
+            axes[i, 0].set_ylabel('Gap / r (median)')
+        for ax in axes[-1]:
+            ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
+        axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
+        fig.text(.45, -.01, f'Width sweep, {OPT_NAME.get(opt, opt)}, η = 0.05: data (−r, −1), (r, 1), k neurons. '
+                 f'Completed runs, {STAT_NAME["median"]}. Reference lines through the r = 1 curve at t = 10⁶.',
+                 ha='center', fontsize=8.5, color=MUTED)
+        fig.tight_layout()
+        save(fig, f'W_gap_vs_t_{opt}')
+        plt.close(fig)
+
+    # summaries against r, a line per width: fast share, exponent, and how often the pattern is still moving
+    metrics = (('fast_share', 'fast runs (%)', lambda v: 100*v['frac_fast']),
+               ('exponent', 'local exponent, last decade (median)',
+                lambda v: v['log10_slope_last_decade']['median'] if v['log10_slope_last_decade'] else np.nan),
+               ('pattern', 'runs (%)', lambda v: 100*v['frac_open'] if v['frac_open'] is not None else np.nan))
+    for name, ylabel, fn in metrics:
+        fig, axes = plt.subplots(len(opts), 2, figsize=(11, 3.2*len(opts)+.6), squeeze=False, sharey=True)
+        for i, o in enumerate(opts):
+            for k in ks:
+                if (o, k) not in cells:
+                    continue
+                res, radii = cells[(o, k)]
+                x = np.arange(len(radii))
+                for m, ax in enumerate(axes[i]):
+                    v = [res[f'r{r:g}_{["fixed", "trainable"][m]}'] for r in radii]
+                    ax.plot(x, [fn(c) for c in v], color=kcol[k], marker='o', ms=4, lw=1.5, label=f'k = {k}')
+                    if name == 'pattern':
+                        ax.plot(x, [100*c['frac_fast'] for c in v], color=kcol[k], marker='s', ms=3, lw=1, ls='--',
+                                label=f'k = {k}, fast')
+            for m, ax in enumerate(axes[i]):
+                ax.set_xticks(range(len(radii)), [f'{r:g}' for r in radii])
+                if 1 in radii:
+                    ax.axvline(radii.index(1), color=MUTED, lw=.8, ls=':')
+                if name == 'exponent':
+                    ax.axhline(1, color=INK, lw=.8, ls='--')
+                    ax.axhline(np.log10(9/8), color=INK, lw=.8, ls=':')
+                else:
+                    ax.set_ylim(-3, 103)
+                ax.set_title(f'{OPT_NAME.get(o, o)}, {MODE_NAME[m].lower()}', fontsize=10, color=INK)
+            axes[i, 0].set_ylabel(ylabel)
+        for ax in axes[-1]:
+            ax.set_xlabel('Data radius r (evenly spaced, not to scale)')
+        axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
+        note = {'fast_share': f'Fast: gap / r falls by ≥ {W_FAST_DROP:g} decade over the last two decades of steps, '
+                              f'or ends below {W_FLOOR:g}.',
+                'exponent': 'Median of log10 gap(t/10) − log10 gap(t) at the last checkpoint t, runs with positive gaps. '
+                            'Dashed: 1 (gap ∝ 1/t); dotted: gap ∝ 1/ln t over 10⁸–10⁹.',
+                'pattern': 'Solid: open pattern, an opposite pair (sign(v_j) y_i < 0) changes sign in the last decade '
+                           'and none stays active through it. Dashed: fast runs, as in W_fast_share.'}
+        fig.text(.45, -.01, f'Width sweep: data (−r, −1), (r, 1), k neurons. {note[name]}', ha='center',
+                 fontsize=8.5, color=MUTED)
+        fig.tight_layout()
+        save(fig, f'W_{name}')
+        plt.close(fig)
+    return out
+
+
 def main():
     global TEX
     ap = argparse.ArgumentParser()
@@ -755,21 +941,27 @@ def main():
                     help='also write editable pgfplots/TikZ figures to figures/tikz/ and figures/figures.tex')
     ap.add_argument('--e-dir', nargs='+', default=None,
                     help='run E result folders to merge (same step budget). Default: every results_E*/ folder')
+    ap.add_argument('--w-dir', nargs='+', default=None,
+                    help='width-sweep folders, one per optimizer and k. Default: every results_W*/ folder')
+    ap.add_argument('--only', nargs='+', choices=list('ABCDEFW'), default=None,
+                    help='analyse only these runs; their entries replace those in the existing summary.json')
     args = ap.parse_args()
+    want = set(args.only or 'ABCDEFW')
     TEX = args.tex
     plt = setup()
     summary = {}
-    dA = load('A')
+    dA = load('A') if want & set('ABCD') else None
     if dA is not None:
-        summary['A_main'] = analyze_A(dA, plt)
+        if 'A' in want:
+            summary['A_main'] = analyze_A(dA, plt)
         for exp, fn in (('B', analyze_B), ('C', analyze_C), ('D', analyze_D)):
-            d = load(exp)
+            d = load(exp) if exp in want else None
             if d is None:
                 continue
             summary[{'B': 'B_rate', 'C': 'C_output_init', 'D': 'D_learning_rate'}[exp]] = (
                 fn(d, plt) if exp == 'B' else fn(d, dA, plt))
     e_dirs = [Path(x) for x in args.e_dir] if args.e_dir else sorted(ROOT.glob('results_E*'))
-    e_dirs = [x for x in e_dirs if (x/'trajectories.npz').exists()]
+    e_dirs = [x for x in e_dirs if (x/'trajectories.npz').exists()] if 'E' in want else []
     if e_dirs:
         dE = load_merged(e_dirs)
         dB = load('B')
@@ -778,11 +970,15 @@ def main():
             summary[key] = analyze_E({k: v if k == 'checkpoints' else v[dE['optimizer'] == opt]
                                       for k, v in dE.items()}, dB, plt, opt)
             summary[key]['folders'] = [x.name for x in e_dirs]
-    f_dirs = [x for x in sorted(ROOT.glob('results_F*')) if (x/'trajectories.npz').exists()]
+    f_dirs = [x for x in sorted(ROOT.glob('results_F*')) if (x/'trajectories.npz').exists()] if 'F' in want else []
     if f_dirs:
         summary['F_wide'] = analyze_F(f_dirs, plt)
-    metas = {exp: ROOT/f'results_{exp}'/'meta.json' for exp in 'ABCD'}
-    metas.update({x.name: x/'meta.json' for x in e_dirs+f_dirs})
+    w_dirs = [Path(x) for x in args.w_dir] if args.w_dir else sorted(ROOT.glob('results_W*'))
+    w_dirs = [x for x in w_dirs if (x/'trajectories.npz').exists()] if 'W' in want else []
+    if w_dirs:
+        summary['W_width'] = analyze_W(w_dirs, plt)
+    metas = {exp: ROOT/f'results_{exp}'/'meta.json' for exp in 'ABCD' if exp in want}
+    metas.update({x.name: x/'meta.json' for x in e_dirs+f_dirs+w_dirs})
     for exp, m in metas.items():
         if m.exists():
             meta = json.loads(m.read_text())
@@ -791,6 +987,11 @@ def main():
                 'measure_seconds', 'workers')}
     if TEX:
         write_tex()
+    if args.only and (ROOT/'summary.json').exists():          # keep the entries of the runs not analysed now
+        old = json.loads((ROOT/'summary.json').read_text())
+        old.update({k: v for k, v in summary.items() if k != 'run_info'})
+        old.setdefault('run_info', {}).update(summary.get('run_info', {}))
+        summary = old
     (ROOT/'summary.json').write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=1)[:6000])
 
