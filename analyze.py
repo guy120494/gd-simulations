@@ -759,8 +759,8 @@ def analyze_F(dirs, plt):
     if opts:
         scol = {sp: cmap(.85*i/max(1, len(spreads)-1)) for i, sp in enumerate(spreads)}
         metrics = (('fast_share', 'fast runs (%)', lambda v: 100*v['frac_fast']),
-                   ('stuck_at_margin', 'neuron stays on for an opposite\nmargin point (%)',
-                    lambda v: 100*v['frac_opposite_active_at_margin']),
+                   ('stuck', 'a neuron stays on for a point\nof the other label (%)',
+                    lambda v: 100*v['frac_opposite_active']),
                    ('exponent', 'local exponent, last decade (median)',
                     lambda v: v['log10_slope_last_decade']['median'] if v['log10_slope_last_decade'] else np.nan))
         for name, ylabel, fn in metrics:
