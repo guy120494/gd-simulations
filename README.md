@@ -208,6 +208,13 @@ sbatch -c 32 run_F.sbatch --optimizer gd --k 4 --d 1 --n 2 --seeds 200 --radii 0
 sbatch run_U.sbatch results_W_k3_gd:0.5 results_W_k4_gd:0.5 results_W_k10_gd:0.5 results_F_gd_s0.1:0.5,0.9
 ```
 
+`run_factors.py` asks what breaks the fast rate of the two-neuron network at ( r < 1 ), changing one property of the data at a time: asymmetric points, more points in 1D, two points in ( \mathbb{R}^5 ), 20 points in ( \mathbb{R}^5 ), and one extra point at a chosen distance (`python run_factors.py list` describes the cases). GD, fixed output weights, about 100 runs per case and radius; results in `results_T/<case>_r<r>.npz`.
+
+```bash
+sbatch run_factors.sbatch sym1d asym1d sym5d two5d extra1.2 extra1.5 extra2 extra3
+sbatch run_factors.sbatch many1d disk
+```
+
 `python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, the 1-D kink path against the pattern enumeration, a 2-D ray search, and rotation invariance.
 
 ---
