@@ -569,12 +569,54 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5, stat='me
 
 OPT_NAME = {'gd': 'GD', 'adam': 'Adam', 'adam0': 'Adam (ε = 0)'}
 OPT_COLOR = {'gd': BLUE, 'adam': AQUA, 'adam0': ORANGE}
-FAST = 1e-3       # run F: a run is "fast" when gap / r < FAST at the last checkpoint
+FAST = 1e-3       # also reported: the share of runs with gap / r < FAST at the last checkpoint
+TAU = 1e-4        # a preactivation is pinned at the kink when |W_j x_i + b_j| < TAU (|W_j| |x_i| + |b_j|)
+FAST_DROP = .75   # fast: gap / r falls by this many decades over the last two decades of steps,
+FLOOR = 1e-10     # or ends below this (rounding)
+
+
+def is_fast(G, t):
+    """Per run: fast is decided by the rate, not by a threshold on the gap. gap / r falls by at least FAST_DROP decades
+    over the last two decades of steps (mean local exponent 3/8; 1/ln t gives a drop of about 0.1, trainable output
+    weights at r = 0.5 about 0.4, t^-1/2 gives 1), or ends within FLOOR of 0, where rounding makes the exponent meaningless.
+    A run whose margin exceeds r (gap clearly negative) is not fast: r is the largest linear margin, and a nonlinear
+    network can beat it when the other coordinates help (run F at small r / spread), so r is not its limit."""
+    j = int(np.searchsorted(t, t[-1]//100))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return (np.log10(G[:, j])-np.log10(G[:, -1]) >= FAST_DROP) | (np.abs(G[:, -1]) < FLOOR)
+
+
+def pattern_flags(d):
+    """Activation pattern of the opposite pairs, per run. A pair (point i, neuron j) is opposite when the neuron's
+    output weight votes against the point's label, sign(v_j) y_i < 0 (the paper's C_i). Returns per run: the number
+    of opposite pairs pinned at the kink at the last checkpoint, the number whose sign changes between checkpoints of
+    the last decade (0 = frozen, as for r >= 1 in the two-neuron theory), and the number active (above TAU) at every
+    checkpoint of the last decade: a neuron that stays on for a point of the other label. The last number is also
+    returned restricted to the points that set the margin (distance within 1% of it) at the last checkpoint."""
+    t, k, dd = d['checkpoints'], int(d['k']), int(d['d'])
+    last = np.flatnonzero(t >= t[-1]/10)
+    p = d['params'][:, last]                                         # (runs, checkpoints, k (d + 2))
+    W = p[..., :k*dd].reshape(*p.shape[:2], k, dd)
+    b = p[..., k*dd:k*dd+k]
+    v = p[:, -1, k*dd+k:]
+    X, y = d['X'], d['y']
+    pre = np.einsum('rnd,rckd->rcnk', X, W)+b[:, :, None, :]
+    scale = (np.linalg.norm(X, axis=-1)[:, None, :, None]*np.linalg.norm(W, axis=-1)[:, :, None, :]
+             + np.abs(b)[:, :, None, :])
+    opp = np.sign(v)[:, None, :]*y[:, :, None] < 0                   # (runs, n, k)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        pinned = (np.abs(pre[:, -1])/np.maximum(scale[:, -1], 1e-300) < TAU) & opp
+        on = np.all(pre/np.maximum(scale, 1e-300) > TAU, axis=1) & opp
+    sg = pre > 0
+    flips = np.any(sg[:, 1:] != sg[:, :-1], axis=1) & opp
+    with np.errstate(invalid='ignore'):
+        support = d['distances'][:, -1] <= 1.01*d['margins'][:, -1, None]
+    return pinned.sum((1, 2)), flips.sum((1, 2)), on.sum((1, 2)), (on & support[:, :, None]).sum((1, 2))
 
 
 def analyze_F(dirs, plt):
     """Run F (k = 10 neurons, disk data in R^5, n = 20, first coordinate +-r): gap / r against t per optimizer, the
-    share of fast runs (gap / r < FAST at the end) against r, and fast and slow runs apart where both are common.
+    share of fast runs (see is_fast) against r, and fast and slow runs apart where both are common.
     The hyperplane x_1 = 0 separates with margin r, the largest linear margin for every dataset used."""
     groups = {}           # (optimizer, spread) -> folders; folders of one key (other radii) are merged run by run
     for x in dirs:
@@ -607,6 +649,8 @@ def analyze_F(dirs, plt):
         T = int(t[-1])
         decs = [s for s in (10**k for k in range(3, 10)) if s <= T]
         j8, jT = col(d, T//10), len(t)-1
+        fast_all = is_fast(G, t)
+        _, flips, on, on_sup = pattern_flags(d)
         res = dict(folders=folder[key], spread=sp, steps=T, runs=int(len(R)),
                    completed=int((st == 0).sum()), nonfinite=int((st == 2).sum()), filter_failed=int((st == 1).sum()))
         for r in radii:
@@ -618,8 +662,15 @@ def analyze_F(dirs, plt):
                 res[f'r{r:g}_{["fixed", "trainable"][m]}'] = dict(
                     n=int(len(ids)), attempted=int(np.sum((R == r) & (mode == m))),
                     gap_over_r_median_by_decade={str(s): float(np.median(g[:, col(d, s)])) for s in decs},
-                    frac_fast=float(np.mean(g[:, jT] < FAST)),
-                    frac_margin_above_r=float(np.mean(g[:, jT] < 0)),
+                    frac_fast=float(np.mean(fast_all[ids])),
+                    frac_below_FAST=float(np.mean(g[:, jT] < FAST)),
+                    frac_moving=float(np.mean(flips[ids] > 0)),
+                    frac_opposite_active=float(np.mean(on[ids] > 0)),
+                    frac_opposite_active_at_margin=float(np.mean(on_sup[ids] > 0)),
+                    median_opposite_active=float(np.median(on[ids])),
+                    n_fast_active=[int(np.sum(fast_all[ids] & (on[ids] > 0))), int(np.sum(on[ids] > 0))],
+                    n_fast_active_at_margin=[int(np.sum(fast_all[ids] & (on_sup[ids] > 0))), int(np.sum(on_sup[ids] > 0))],
+                    frac_margin_above_r=float(np.mean(g[:, jT] < -FLOOR)),
                     log10_slope_last_decade=stats(sl) if len(sl) else None,
                     median_gap_times_ln_t={str(s): float(np.median(g[:, col(d, s)])*np.log(s)) for s in decs[-3:]})
         out[opt+tag] = res
@@ -657,11 +708,11 @@ def analyze_F(dirs, plt):
         fr = [v['frac_fast'] for v in res.values() if isinstance(v, dict)]
         if max(fr) >= .1:
             fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), sharey=True)
-            lo = FAST
+            lo = 1.
             for m, ax in enumerate(axes):
                 for r in radii:
                     ids = np.flatnonzero((R == r) & (mode == m) & (st == 0))
-                    fast = G[ids, jT] < FAST
+                    fast = fast_all[ids]
                     if fast.any():
                         lo = min(lo, np.nanmin(np.median(G[ids[fast]][:, mask], 0)))
                     for sel, ls, word in ((fast, '-', 'fast'), (~fast, '--', 'slow')):
@@ -670,13 +721,12 @@ def analyze_F(dirs, plt):
                                     color=colors[r], ls=ls, lw=1.5, label=f'r = {r:g}, {word} ({sel.sum()})')
                 ax.set_xscale('log'); ax.set_yscale('log')
                 ax.set_ylim(max(lo/3, 1e-12), 1)
-                ax.axhline(FAST, color=MUTED, lw=.8, ls=':')
                 ax.set_title(MODE_NAME[m], fontsize=10, color=INK)
                 ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
                 ax.legend(loc='lower left', fontsize=6.5, ncol=2)
             axes[0].set_ylabel('Gap / r (median)')
-            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, spread {sp:g}. Solid: runs with gap / r < {FAST:g} at t = {T:.0e} '
-                     '(fast); dashed: the rest (slow); run counts in brackets.', ha='center', fontsize=8.5, color=MUTED)
+            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, spread {sp:g}. Solid: fast runs (gap / r falls by ≥ {FAST_DROP:g} decades '
+                     f'over the last two decades of steps, or ends below {FLOOR:g}); dashed: the rest (slow); run counts in brackets.', ha='center', fontsize=8.5, color=MUTED)
             fig.tight_layout()
             save(fig, f'F_fast_slow_{opt}{tag}')
             plt.close(fig)
@@ -694,10 +744,10 @@ def analyze_F(dirs, plt):
         ax.axvline(radii.index(1), color=MUTED, lw=.8, ls=':')
     ax.set_xticks(range(len(radii)), [f'{r:g}' for r in radii])
     ax.set_xlabel('Data radius r (evenly spaced, not to scale)')
-    ax.set_ylabel(f'Runs with gap / r < {FAST:g} at the end (%)')
+    ax.set_ylabel('Fast runs (%)')
     ax.set_ylim(-3, 103)
     ax.legend(fontsize=8, loc='upper right')
-    fig.text(.5, -.03, 'Run F: share of completed runs that reach the max margin to 0.1% within the step budget.',
+    fig.text(.5, -.03, f'Run F: completed runs whose gap / r falls by ≥ {FAST_DROP:g} decades over the last two decades of steps.',
              ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
     save(fig, 'F_fast_share_vs_radius')
@@ -708,7 +758,9 @@ def analyze_F(dirs, plt):
     opts = [o for o in dict.fromkeys(o for o, _ in order) if sum(k[0] == o for k in order) > 1]
     if opts:
         scol = {sp: cmap(.85*i/max(1, len(spreads)-1)) for i, sp in enumerate(spreads)}
-        metrics = (('fast_share', f'gap / r < {FAST:g} at the end (%)', lambda v: 100*v['frac_fast']),
+        metrics = (('fast_share', 'fast runs (%)', lambda v: 100*v['frac_fast']),
+                   ('stuck_at_margin', 'neuron stays on for an opposite\nmargin point (%)',
+                    lambda v: 100*v['frac_opposite_active_at_margin']),
                    ('exponent', 'local exponent, last decade (median)',
                     lambda v: v['log10_slope_last_decade']['median'] if v['log10_slope_last_decade'] else np.nan))
         for name, ylabel, fn in metrics:
@@ -735,7 +787,7 @@ def analyze_F(dirs, plt):
                     if i == len(opts)-1:
                         ax.set_xlabel('r' if c % 2 == 0 else 'r / (s√d)')
                 axes[i, 0].set_ylabel(f'{OPT_NAME.get(o, o)}\n{ylabel}', fontsize=9)
-                if name == 'fast_share':
+                if name != 'exponent':
                     axes[i, 0].set_ylim(-3, 103)
             axes[0, -1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5, title='spread')
             fig.text(.5, -.01, 'Run F spread sweep: the other d − 1 coordinates lie in the ball of radius s·√d '
@@ -750,46 +802,12 @@ def analyze_F(dirs, plt):
 
 
 # ----------------------------------------------------------------------------- W (width sweep)
-TAU = 1e-4        # a preactivation is pinned at the kink when |W_j x_i + b_j| < TAU (|W_j| |x_i| + |b_j|)
-W_FAST_DROP = 1.  # width sweep: fast = gap / r falls by this many decades over the last two decades of steps,
-W_FLOOR = 1e-10   # or ends below this (rounding)
-
-
-def pattern_flags(d):
-    """Activation pattern of the opposite pairs, per run. A pair (point i, neuron j) is opposite when the neuron's
-    output weight votes against the point's label, sign(v_j) y_i < 0 (the paper's C_i). Returns per run: the number
-    of opposite pairs pinned at the kink at the last checkpoint, the number whose sign changes between checkpoints of
-    the last decade (0 = frozen, as for r >= 1 in the two-neuron theory), and the number active (above TAU) at every
-    checkpoint of the last decade: a neuron that stays on for a point of the other label."""
-    t, k, dd = d['checkpoints'], int(d['k']), int(d['d'])
-    last = np.flatnonzero(t >= t[-1]/10)
-    p = d['params'][:, last]                                         # (runs, checkpoints, k (d + 2))
-    W = p[..., :k*dd].reshape(*p.shape[:2], k, dd)
-    b = p[..., k*dd:k*dd+k]
-    v = p[:, -1, k*dd+k:]
-    X, y = d['X'], d['y']
-    pre = np.einsum('rnd,rckd->rcnk', X, W)+b[:, :, None, :]
-    scale = (np.linalg.norm(X, axis=-1)[:, None, :, None]*np.linalg.norm(W, axis=-1)[:, :, None, :]
-             + np.abs(b)[:, :, None, :])
-    opp = np.sign(v)[:, None, :]*y[:, :, None] < 0                   # (runs, n, k)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        pinned = (np.abs(pre[:, -1])/np.maximum(scale[:, -1], 1e-300) < TAU) & opp
-        on = np.all(pre/np.maximum(scale, 1e-300) > TAU, axis=1) & opp
-    sg = pre > 0
-    flips = np.any(sg[:, 1:] != sg[:, :-1], axis=1) & opp
-    return pinned.sum((1, 2)), flips.sum((1, 2)), on.sum((1, 2))
-
-
 def analyze_W(dirs, plt):
     """Width sweep: run E's data (points (-r, -1), (r, 1) in 1D) with k neurons. Per optimizer, k, r and output-weight
     mode: the share of fast runs, the local exponent over the last decade, and the activation pattern of the opposite
     pairs. The two-neuron theory predicts fast runs with a moving pattern for r < 1 and a frozen pattern with
     gap ~ 1/ln t for r >= 1.
-    Fast is decided by the rate, not by a threshold on the gap: the gap / r falls by at least W_FAST_DROP decades over
-    the last two decades of steps (a mean local exponent of 1/2 or more; 1/ln t gives about 0.1), or ends below
-    W_FLOOR, where rounding makes the exponent meaningless. A threshold such as gap / r < FAST counts runs that are
-    slow with a small constant, and the intermediate rate of trainable output weights at r = 0.5 (exponent about
-    0.25 in run E too), as fast. The pattern is open when an opposite pair changes sign in the last decade and no
+    Fast is decided by the rate (is_fast). The pattern is open when an opposite pair changes sign in the last decade and no
     opposite pair stays active through it."""
     runs = {}
     for x in dirs:
@@ -813,10 +831,9 @@ def analyze_W(dirs, plt):
         G = d['gaps']/R[:, None]
         T = int(t[-1])
         decs = [s for s in (10**e for e in range(3, 10)) if s <= T]
-        j7, j8, jT = col(d, T//100), col(d, T//10), len(t)-1
-        pinned, flips, on = pattern_flags(d)
-        with np.errstate(invalid='ignore', divide='ignore'):
-            fast_all = (np.log10(G[:, j7])-np.log10(G[:, jT]) >= W_FAST_DROP) | (G[:, jT] < W_FLOOR)
+        j8, jT = col(d, T//10), len(t)-1
+        pinned, flips, on, _ = pattern_flags(d)
+        fast_all = is_fast(G, t)
         radii = sorted(set(R.tolist()))
         res = dict(folder=name, k=k, steps=T, runs=int(len(R)), completed=int((st == 0).sum()),
                    filter_failed=int((st == 1).sum()), nonfinite=int((st == 2).sum()))
@@ -920,8 +937,8 @@ def analyze_W(dirs, plt):
         for ax in axes[-1]:
             ax.set_xlabel('Data radius r (evenly spaced, not to scale)')
         axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
-        note = {'fast_share': f'Fast: gap / r falls by ≥ {W_FAST_DROP:g} decade over the last two decades of steps, '
-                              f'or ends below {W_FLOOR:g}.',
+        note = {'fast_share': f'Fast: gap / r falls by ≥ {FAST_DROP:g} decades over the last two decades of steps, '
+                              f'or ends below {FLOOR:g}.',
                 'exponent': 'Median of log10 gap(t/10) − log10 gap(t) at the last checkpoint t, runs with positive gaps. '
                             'Dashed: 1 (gap ∝ 1/t); dotted: gap ∝ 1/ln t over 10⁸–10⁹.',
                 'pattern': 'Solid: open pattern, an opposite pair (sign(v_j) y_i < 0) changes sign in the last decade '
