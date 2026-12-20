@@ -29,8 +29,9 @@ import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+import daqp
 import numpy as np
-from scipy.optimize import nnls
+from scipy.optimize import lsq_linear
 
 from run_experiment import ADAM, DECADES, FILTER_STEP, OPTIMIZERS, ROOT, compile_library, make_checkpoints
 from wide_network_experiments.disk_dataset import create_disk_dataset
@@ -101,40 +102,88 @@ QP_LOOPED = dict(   # x, G (10 x 5, row-major), h, a, c of a region on which qua
        -0.5787958242290552, -1.3781780516014936, 0.591359967735392, -0.055104128773383054, -0.38525055680861253,
        4.29264218018547, -0.24878255946811176, -0.6885838673336808, 1.2884128868475209, -0.3053028618517601,
        -1.7809478311745572, -0.8188668078348542, -1.3250205410025881, 2.593296299462133, -0.928047751811819])
+QP_CRASHED = dict(  # G (10 x 5, row-major), h, a, c (x = 0) of a nearly empty region from run F on which scipy's NNLS crashes
+    G=[0.9930603822493963, -0.05007452722501694, 0.030898804253371007, -0.024279933241275465, 0.09889068544299244,
+       0.4529916397277241, 0.7691103190450338, -0.22703678899255186, -0.32617389082076326, 0.2129149615833287,
+       0.9901226318586702, -0.0602815852619713, 0.03573912315798715, -0.029416442289635837, 0.11781635013224116,
+       0.9961773497665868, -0.03701765247412905, 0.02327806300802776, -0.01789292025067975, 0.07347350818370693,
+       0.9924206496768051, -0.05256782036024721, 0.03182941795256031, -0.025566983359523326,
+       0.10330099647310263, -0.4222013106351949, -0.13673784291623925, 0.28890334530988876, -0.7891828038629654,
+       0.3110854782343289, -0.1686230458828859, 0.002952846132133926, 0.37595231611830626, 0.8863852680376219,
+       0.2110416113188403, 0.9903329455342836, 0.03499548517322041, -0.052312354866693576, 0.04951383006684487,
+       -0.11325975087070128, 0.9930684987326235, 0.06312382917797084, -0.020238916330572166,
+       0.01849442475749653, -0.09528211549654599, -0.9779228526250009, -0.09708832750363688, 0.0471288807075915,
+       -0.028037180437523925, 0.1767301221996141],
+    h=[-0.3901326116413523, 0.7760554363256489, -0.38734632447914574, -0.3932780606749839, -0.38945455267820167,
+       -0.6027505223923647, 0.45975838998015145, 0.029185892110063796, 0.005953626391000232,
+       -0.12249332052931294],
+    a=[0.992091918849875, 0.04912769948517908, -0.03623222439562108, 0.03395951400507156, -0.10427881385953516],
+    c=-0.01753320328774818)
+EMPTY_RHO = 1e5
 
 
-def polyhedron_distance(x, G, h, a=None, c=None):
-    """Euclidean distance from x to {z : G z <= h, a.z + c = 0} (equality optional); inf if the set is empty.
+def polyhedron_distance(x, G, h, a=None, c=None, best=np.inf):
+    """Euclidean distance from x to {z : G z <= h, a.z + c = 0} (equality optional). Returns inf if the set is empty or
+    provably no closer than `best`.
 
-    With u = z - x this is the least-distance problem min |u| s.t. E u >= f, solved as in Lawson & Hanson, Solving Least
-    Squares Problems, ch. 23: scipy's NNLS min |M l - e|, l >= 0, with M = [E^T; f^T] and e = (0, ..., 0, 1); the set is
-    empty when the residual r = M l - e vanishes, and otherwise u = -r[:-1]/r[-1]. NNLS (an active-set method with an
-    iteration limit) always returns; quadprog, used before, looped forever on some regions (QP_LOOPED). The NNLS point is
-    then refined exactly: the least-norm point of the face of the constraints NNLS made active, kept if it is feasible
-    and no longer. Constraints are scaled to unit normals, which leaves the set unchanged."""
+    With u = z - x this is the QP min |u|^2/2 s.t. A u <= ub (last row an equality), constraints scaled to unit normals,
+    solved by DAQP, a dual active-set solver. No answer is taken on trust, since other solvers fail silently on the
+    degenerate regions met here (quadprog loops on QP_LOOPED; scipy's NNLS crashes on QP_CRASHED and can return a wrong
+    point): a distance must satisfy the KKT conditions. If DAQP calls the set empty, multipliers l (l >= 0 on the
+    inequalities) of the QP with slack, A u - t <= ub and cost + EMPTY_RHO t^2/2, bound the distance: any u in the set
+    has |u| >= -ub.l/|A^T l|, whatever l is. The region is dropped if that reaches `best`. What is left goes to
+    scipy's bounded least squares (BVLS) in the form of Lawson & Hanson, ch. 23; that point is checked too, and a distance
+    that cannot be certified is logged."""
+    d, m = len(x), len(h)
     gn = np.linalg.norm(G, axis=1)
     gn = np.where(gn > 0, gn, 1.)
-    E, f = -G/gn[:, None], (G@x-h)/gn
+    A, ub = G/gn[:, None], (h-G@x)/gn
     if a is not None:
         an = np.linalg.norm(a)
-        g = (a@x+c)/an
-        E, f = np.vstack([E, a/an, -a/an]), np.r_[f, -g, g]
+        A, ub = np.vstack([A, a/an]), np.r_[ub, -(a@x+c)/an]
+    lb = np.full(len(ub), -1e30)
+    lb[m:] = ub[m:]
+    sense = np.zeros(len(ub), dtype=np.int32)
+    sense[m:] = 5                                                                # equality
+    u, _, flag, info = daqp.solve(np.eye(d), np.zeros(d), np.ascontiguousarray(A), ub.copy(), lb.copy(), sense)
+    if flag > 0:
+        lam = np.asarray(info['lam'])
+        tol = 1e-7*(1+np.linalg.norm(u))
+        if (np.all(A@u <= ub+tol) and np.all(A@u >= lb-tol) and np.linalg.norm(u+A.T@lam) <= tol
+                and np.all(lam[:m] >= -1e-9*(1+np.abs(lam).max()))):
+            act = lam != 0                                                       # exact point of the active face
+            if act.any():
+                w = np.linalg.lstsq(A[act], ub[act], rcond=None)[0]
+                if np.all(A@w <= ub+1e-2*tol) and np.all(A@w >= lb-1e-2*tol) and np.linalg.norm(w-u) <= 10*tol:
+                    u = w
+            return float(np.linalg.norm(u))
+    else:
+        H = np.eye(d+1)
+        H[d, d] = EMPTY_RHO
+        slack = np.r_[-np.ones(m), np.zeros(len(ub)-m)]
+        info = daqp.solve(H, np.zeros(d+1), np.ascontiguousarray(np.c_[A, slack]), ub.copy(), lb.copy(), sense.copy())[3]
+        lam = np.array(info['lam'])
+        lam[:m] = np.maximum(lam[:m], 0.)
+        val = -(ub@lam)
+        if val > 1e-12*(np.abs(ub)@np.abs(lam)) and val >= min(best, 1e6)*np.linalg.norm(A.T@lam):
+            return np.inf
+    E, f = -A, -ub
+    if a is not None:
+        E, f = np.vstack([E, A[-1]]), np.r_[f, ub[-1]]
+    e = np.r_[np.zeros(d), 1.]
     M = np.vstack([E.T, f])
-    e = np.zeros(len(x)+1)
-    e[-1] = 1.
-    lam = nnls(M, e, maxiter=50*M.shape[1])[0]
+    lam = lsq_linear(M, e, bounds=(0, np.inf), method='bvls', tol=1e-14).x
     r = M@lam-e
     if not r[-1] < -1e-15:
         return np.inf
     u = -r[:-1]/r[-1]
-    tol = 1e-9*(1+np.linalg.norm(x)+np.linalg.norm(u))
-    if np.min(E@u-f) < -1e3*tol:           # the NNLS point is outside: the set is empty up to rounding
+    dist = float(np.linalg.norm(u))
+    if np.min(E@u-f) < -1e-6*(1+np.linalg.norm(x)+dist):                         # not in the set: empty up to rounding
         return np.inf
-    act = lam > 0
-    up = np.linalg.lstsq(E[act], f[act], rcond=None)[0]
-    if np.min(E@up-f) >= -tol and np.linalg.norm(up) <= np.linalg.norm(u)*(1+1e-6):
-        u = up
-    return float(np.linalg.norm(u))
+    low = (f@lam)/max(np.linalg.norm(E.T@lam), 1e-300)                            # |u| >= low on the set
+    if dist > 1e-9 and low < dist*(1-1e-5) and low < best:
+        print(f'[distance] not certified: {low:.6g} <= distance <= {dist:.6g}, best {best:.6g}', flush=True)
+    return dist
 
 
 def zero_set_distances(theta, X, k, d):
@@ -200,7 +249,7 @@ def zero_set_distances_enum(theta, X, k, d):
         best = np.inf
         for s in np.flatnonzero(zero_region):
             G = signs[s][:, None]*W
-            best = min(best, polyhedron_distance(x, G, -signs[s]*b))
+            best = min(best, polyhedron_distance(x, G, -signs[s]*b, best=best))
         lb = np.full(len(A), np.inf)
         nz = ~flat
         lb[nz] = np.abs(A[nz]@x+C[nz])/anorm[nz]
@@ -214,7 +263,7 @@ def zero_set_distances_enum(theta, X, k, d):
             if np.all(G@foot-h <= 1e-10*(np.abs(G)@np.abs(foot)+np.abs(h)+1.)):
                 best = lb[s]                                  # foot of the perpendicular lies in the region
             else:
-                best = min(best, polyhedron_distance(x, G, h, a, c))
+                best = min(best, polyhedron_distance(x, G, h, a, c, best))
         out[i] = best
     return out
 
@@ -348,6 +397,13 @@ def distance_test(rng):
                              q['c'])
     assert abs(dq-76.93241868655828) < 1e-9*76.93241868655828, dq
     res['distance_regression_qp_relative_error'] = abs(dq/76.93241868655828-1)
+    # regression: scipy's NNLS crashes (or hangs) on this one; 2.0456032307531506 is the BVLS distance. A caller with a
+    # closer region in hand gets the same minimum
+    q = QP_CRASHED
+    q = [np.zeros(5), np.array(q['G']).reshape(10, 5), np.array(q['h']), np.array(q['a']), q['c']]
+    dq = polyhedron_distance(*q)
+    assert abs(dq-2.0456032307531506) < 1e-6 and min(.2, polyhedron_distance(*q, best=.2)) == .2, dq
+    res['distance_regression_crash_error'] = abs(dq-2.0456032307531506)
     # d = 1, k = 2: run E's exact 1-D margin
     worst, cnt = 0., 0
     for _ in range(300):
