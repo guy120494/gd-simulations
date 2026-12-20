@@ -202,6 +202,12 @@ sbatch -c 32 run_F.sbatch --optimizer gd --k 4 --d 1 --n 2 --seeds 200 --radii 0
 - `W_gap_vs_t_<optimizer>`: gap / r against t, one row per width.
 - `W_fast_share`, `W_exponent` and `W_pattern`: against r, one line per width. `W_pattern` shows the open-pattern share and the fast share.
 
+`run_unstick.py` tests whether neurons stuck on for points of the other label cause the slow rate. From the networks saved at step 10⁶ it makes the smallest weight change that turns every stuck pair off (`unstick`), or half of that change, which leaves stuck neurons (`half`), and continues GD to the end of the original run, which is the unchanged control. Restarting without a change reproduces the original run exactly. Results go to `results_U_<source>/all.npz`.
+
+```bash
+sbatch run_U.sbatch results_W_k3_gd:0.5 results_W_k4_gd:0.5 results_W_k10_gd:0.5 results_F_gd_s0.1:0.5,0.9
+```
+
 `python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, the 1-D kink path against the pattern enumeration, a 2-D ray search, and rotation invariance.
 
 ---

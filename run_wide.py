@@ -181,7 +181,7 @@ def polyhedron_distance(x, G, h, a=None, c=None, best=np.inf):
     if np.min(E@u-f) < -1e-6*(1+np.linalg.norm(x)+dist):                         # not in the set: empty up to rounding
         return np.inf
     low = (f@lam)/max(np.linalg.norm(E.T@lam), 1e-300)                            # |u| >= low on the set
-    if dist > 1e-9 and low < dist*(1-1e-5) and low < best:
+    if dist > 1e-9 and low < dist*(1-1e-5) and low < min(best, 100.):            # farther regions never set a margin
         print(f'[distance] not certified: {low:.6g} <= distance <= {dist:.6g}, best {best:.6g}', flush=True)
     return dist
 
