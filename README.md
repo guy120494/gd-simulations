@@ -215,6 +215,8 @@ sbatch run_factors.sbatch sym1d asym1d sym5d two5d extra1.2 extra1.5 extra2 extr
 sbatch run_factors.sbatch many1d disk
 ```
 
+`python analyze.py --only T` reads `results_T/` (or `--t-dir`) and replaces only the entry `T_factors` of `summary.json`: per case and radius the share of fast runs (same rule as the width sweep), the decades the gap falls over each of the last two decades, the final gap / best margin, and the hand prediction where there is one. Figures: `T_factors` (median gap against steps at r = 0.5 and 1.1, one column per property changed, the paper's data dashed in each) and `T_factors_vs_r` (fast share and decay against r).
+
 `python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, the 1-D kink path against the pattern enumeration, a 2-D ray search, and rotation invariance.
 
 ---

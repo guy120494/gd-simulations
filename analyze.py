@@ -4,6 +4,7 @@ Run: python analyze.py   ->  figures/*.png|pdf, summary.json, RESULTS.md
      python analyze.py --e-dir DIR [DIR ...]   run E (data radius r) folders to merge. Default: every results_E*/
      Run F (wide network) is read from every results_F*/ folder; folders with the same optimizer and spread are merged.
      The width sweep is read from every results_W*/ folder (one per optimizer and k); --only W analyses it alone.
+     The two-neuron factor experiment (run_factors.py) is read from results_T/ (--t-dir); --only T analyses it alone.
      Run E and F gap curves come in two statistics: median with interquartile band (no suffix) and geometric mean
      with +-1/2 std of the log (suffix _meanlog).
      python analyze.py --tex   additionally -> figures/tikz/*.tex (pgfplots) and figures/figures.tex
@@ -951,6 +952,128 @@ def analyze_W(dirs, plt):
     return out
 
 
+T_CASES = {   # name: label. The paper's data, then one property changed at a time (run_factors.py)
+    'sym1d': '±r (paper)', 'asym1d': '−0.8r, 1.2r',
+    'extra3': 'extra point at 3r', 'extra2': 'extra point at 2r', 'extra1.5': 'extra point at 1.5r',
+    'extra1.2': 'extra point at 1.2r',
+    'many1d': '20 points, 1D', 'sym5d': '±r on an axis of R⁵', 'two5d': '2 generic points, R⁵',
+    'disk': '20 points, R⁵'}
+
+
+def t_prediction(case, r):
+    """Hand calculations (not proofs). Extra positive point at q r, r < 1: gap ~ t^-p with p = min(1, (q - 1) / 2),
+    on top of the 1/ln t drift. Asymmetric pair -0.8r, 1.2r with r >= 1.03: each neuron is active on its own point only,
+    and the limit of that pattern has f(0) != 0, so the gap tends to a constant instead of to 0."""
+    if case.startswith('extra') and r < 1:
+        return {'power': min(1., (float(case[5:])-1)/2)}
+    if case == 'asym1d' and .96*r*r >= 1:
+        a, b = 1.2*r, .8*r
+        x = (1/(1+b*b)-1/(1+a*a))/(a/(1+a*a)+b/(1+b*b))
+        return {'limit_gap_over_best': ((a-b)/2-x)/r}
+    return {}
+
+
+def analyze_T(folder, plt):
+    """Two neurons, GD, fixed output weights: the paper's data (-r, -1), (r, 1) and variants that change one property at
+    a time (asymmetry, an extra point, more points, dimension). Gap = (largest linear margin - margin) / largest linear
+    margin. Per case and r: share of fast runs (is_fast), decay over the last two decades and the final gap."""
+    files = {}
+    for f in sorted(Path(folder).glob('*.npz')):
+        m = re.fullmatch(r'(.+)_r([0-9.]+)', f.stem)
+        if m and m[1] in T_CASES:
+            files[(m[1], float(m[2]))] = f
+    if not files:
+        return None
+    out, G = {}, {}
+    for (case, r), f in sorted(files.items(), key=lambda q: (list(T_CASES).index(q[0][0]), q[0][1])):
+        d = np.load(f)
+        t, best = d['t'], d['best']
+        g = (best[:, None]-d['margin'])/best[:, None]
+        G[(case, r)] = (t, g)
+        j7, j8 = int(np.searchsorted(t, t[-1]//100)), int(np.searchsorted(t, t[-1]//10))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            dec = np.log10(g[:, j8])-np.log10(g[:, -1])
+            dec2 = np.log10(g[:, j7])-np.log10(g[:, j8])
+        pos = g[:, -1] > 0
+        out.setdefault(case, {})[f'r{r:g}'] = dict(
+            n=int(len(g)), tried=int(np.size(d['tried'])), steps=float(t[-1]),
+            frac_fast=float(np.mean(is_fast(g, t) & (g[:, -1] > -FLOOR))),
+            frac_margin_above_best=float(np.mean(g[:, -1] < -FLOOR)),
+            log10_drop_last_decade=stats(dec[pos]) if pos.any() else None,
+            log10_drop_previous_decade=stats(dec2[pos]) if pos.any() else None,
+            gap_over_best_final=stats(g[:, -1]),
+            hand_prediction=t_prediction(case, r) or None)
+    radii = sorted({r for _, r in files})
+    rows = [r for r in (.5, 1.1) if any((c, r) in G for c in T_CASES)]
+    cols = (('Asymmetry', ['asym1d'], [BLUE]),
+            ('Distance to the next point', ['extra3', 'extra2', 'extra1.5', 'extra1.2'],
+             ['#9cc3ef', '#5b9be3', '#2a6fc4', '#173f75']),        # one hue, darker = closer point
+            ('More points, more dimensions', ['many1d', 'sym5d', 'two5d', 'disk'], [BLUE, ORANGE, AQUA, YELLOW]))
+    fig, axes = plt.subplots(len(rows), 3, figsize=(12, 3.3*len(rows)+.7), sharex=True, sharey='row', squeeze=False)
+    for i, r in enumerate(rows):
+        for jcol, (title, cases, colors) in enumerate(cols):
+            ax = axes[i, jcol]
+            for case, c, ls, lw in [('sym1d', INK, '--', 1.3)]+[(q, cc, '-', 1.8) for q, cc in zip(cases, colors)]:
+                if (case, r) not in G:
+                    continue
+                t, g = G[(case, r)]
+                k = t >= 1e3
+                med = np.median(g, 0)
+                ax.plot(t[k], np.where(med[k] > 0, med[k], np.nan), color=c, ls=ls, lw=lw, label=T_CASES[case])
+            if ('sym1d', r) in G:          # reference rates through the paper's case at t = 10^6
+                t, g = G[('sym1d', r)]
+                k = t >= 1e5
+                y0 = np.median(g, 0)[int(np.searchsorted(t, 1e6))]
+                ref = (y0*1e6/t[k], '∝ 1/t') if r < 1 else (y0*np.log(1e6)/np.log(t[k]), '∝ 1/ln t')
+                ax.plot(t[k], ref[0], color=MUTED, ls=':', lw=1, label=ref[1])
+            ax.set_xscale('log')
+            ax.set_yscale('log')
+            if i == 0:
+                ax.set_title(title, fontsize=10, color=INK)
+            if jcol == 0:
+                ax.set_ylabel(f'r = {r:g}\nmedian (best − margin) / best')
+            if i == len(rows)-1:
+                ax.set_xlabel('step t')
+            if i == 0 or jcol == 0:
+                ax.legend(fontsize=8, loc='lower left')
+    fig.text(.5, -.01, 'Two neurons, GD, η = 0.05, fixed output weights; 100 completed runs per curve. Dashed: the '
+             'paper\'s data (−r, −1), (r, 1); each other curve changes one property of it ("generic" points change '
+             'two). Dotted: reference rate through the dashed curve at t = 10⁶.', ha='center', fontsize=8.5,
+             color=MUTED, wrap=True)
+    fig.tight_layout()
+    save(fig, 'T_factors')
+    plt.close(fig)
+
+    # fast share and decay against r, one panel per factor
+    fig, axes = plt.subplots(2, 3, figsize=(12, 6.4), sharex=True, sharey='row')
+    x = np.arange(len(radii))
+    for jcol, (title, cases, colors) in enumerate(cols):
+        for case, c, ls in [('sym1d', INK, '--')]+[(q, cc, '-') for q, cc in zip(cases, colors)]:
+            v = [out.get(case, {}).get(f'r{r:g}') for r in radii]
+            axes[0, jcol].plot(x, [100*q['frac_fast'] if q else np.nan for q in v], color=c, ls=ls, marker='o', ms=4,
+                               lw=1.5, label=T_CASES[case])
+            axes[1, jcol].plot(x, [q['log10_drop_last_decade']['median'] if q and q['log10_drop_last_decade']
+                                   else np.nan for q in v], color=c, ls=ls, marker='o', ms=4, lw=1.5)
+        axes[0, jcol].set_title(title, fontsize=10, color=INK)
+        axes[0, jcol].legend(fontsize=8, loc='upper right')
+        for ax in axes[:, jcol]:
+            ax.axvline(radii.index(1) if 1 in radii else np.nan, color=MUTED, lw=.8, ls=':')
+        axes[1, jcol].axhline(1, color=MUTED, lw=.8, ls='--')
+        axes[1, jcol].axhline(np.log10(9/8), color=MUTED, lw=.8, ls=':')
+        axes[1, jcol].set_xticks(x, [f'{r:g}' for r in radii])
+        axes[1, jcol].set_xlabel('data radius r (evenly spaced, not to scale)')
+    axes[0, 0].set_ylim(-3, 103)
+    axes[0, 0].set_ylabel('fast runs (%)')
+    axes[1, 0].set_ylabel('decades the gap falls,\n10⁸ → 10⁹ (median)')
+    fig.text(.5, -.01, f'Two neurons, GD, fixed output weights. Fast: the gap falls by ≥ {FAST_DROP:g} decades over '
+             f'the last two decades of steps, or ends below {FLOOR:g}. Dashed: 1 decade (gap ∝ 1/t); dotted: '
+             f'gap ∝ 1/ln t.', ha='center', fontsize=8.5, color=MUTED)
+    fig.tight_layout()
+    save(fig, 'T_factors_vs_r')
+    plt.close(fig)
+    return out
+
+
 def main():
     global TEX
     ap = argparse.ArgumentParser()
@@ -960,10 +1083,12 @@ def main():
                     help='run E result folders to merge (same step budget). Default: every results_E*/ folder')
     ap.add_argument('--w-dir', nargs='+', default=None,
                     help='width-sweep folders, one per optimizer and k. Default: every results_W*/ folder')
-    ap.add_argument('--only', nargs='+', choices=list('ABCDEFW'), default=None,
+    ap.add_argument('--t-dir', default='results_T',
+                    help='two-neuron factor experiment folder (run_factors.py output). Default: results_T')
+    ap.add_argument('--only', nargs='+', choices=list('ABCDEFWT'), default=None,
                     help='analyse only these runs; their entries replace those in the existing summary.json')
     args = ap.parse_args()
-    want = set(args.only or 'ABCDEFW')
+    want = set(args.only or 'ABCDEFWT')
     TEX = args.tex
     plt = setup()
     summary = {}
@@ -994,6 +1119,10 @@ def main():
     w_dirs = [x for x in w_dirs if (x/'trajectories.npz').exists()] if 'W' in want else []
     if w_dirs:
         summary['W_width'] = analyze_W(w_dirs, plt)
+    if 'T' in want and (ROOT/args.t_dir).is_dir():
+        res = analyze_T(ROOT/args.t_dir, plt)
+        if res:
+            summary['T_factors'] = res
     metas = {exp: ROOT/f'results_{exp}'/'meta.json' for exp in 'ABCD' if exp in want}
     metas.update({x.name: x/'meta.json' for x in e_dirs+f_dirs+w_dirs})
     for exp, m in metas.items():
