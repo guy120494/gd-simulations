@@ -107,7 +107,7 @@ def rate_two_neurons(plt, band=.5):
             m, sd = lg.mean(0), lg.std(0)
             mean[float(r)] = 10**m
             c, ls = style[float(r)]
-            ax.plot(t[k], 10**m[k], color=c, ls=ls, lw=1.4, label=f'r = {r:g}')
+            ax.plot(t[k], 10**m[k], color=c, ls=ls, lw=1.4, label=f'$r = {r:g}$')
             ax.fill_between(t[k], 10**(m-band*sd)[k], 10**(m+band*sd)[k], color=c, alpha=.15, lw=0)
         j = int(np.searchsorted(t, 1e6))
         kk = t >= 1e5
@@ -115,8 +115,8 @@ def rate_two_neurons(plt, band=.5):
         ax.plot(t[kk], mean[2.0][j]*np.log(1e6)/np.log(t[kk]), color=A.MUTED, ls='--', lw=1, label=r'$\propto 1/\ln t$')
         ax.set_xscale('log')
         ax.set_yscale('log')
-        ax.set_xlabel('step t')
-        ax.set_ylabel('gap / r')
+        ax.set_xlabel('step $t$')
+        ax.set_ylabel(A.GAP)
         ax.legend(loc='lower left', ncol=2)
         fig.tight_layout()
         save_pdf(fig, 'paper_rate_two_neurons')

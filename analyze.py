@@ -495,7 +495,7 @@ def analyze_E(d, dB, plt, optimizer='gd'):
                 ax = axes[i, j]
                 ax.set_xscale('log'); ax.set_yscale('log')
                 ax.set_title(f'{COHORT_NAME[cohort]}, {MODE_NAME[j].lower()}', fontsize=10, color=INK)
-            axes[i, 0].set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
+            axes[i, 0].set_ylabel(f'{GAP} ({stat.replace("meanlog", "geometric mean")})')
         for ax in axes[1]:
             ax.set_xlabel(f'{opt_name} updates')
         axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
@@ -551,7 +551,7 @@ def plot_E_vs_1_over_t(d, r, plt, opt_name='GD', tag='', half_window=5, stat='me
         lo = np.nanmin(np.r_[centre[0], centre[1]])
         ax.set_ylim(lo/3, 1)
         ax.set_xscale('log'); ax.set_yscale('log')
-        ax.set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
+        ax.set_ylabel(f'{GAP} ({stat.replace("meanlog", "geometric mean")})')
         ax.set_title(f'{COHORT_NAME[cohort]} ({len(f)} pairs), r = {r:g}', fontsize=10, color=INK)
         bx.axhline(1, color=INK, ls='--', lw=1.2, label='slope 1 = rate 1/t')
         bx.set_xscale('log')
@@ -575,6 +575,7 @@ OPT_NAME = {'gd': 'GD', 'adam': 'Adam', 'adam0': 'Adam (ε = 0)'}
 OPT_COLOR = {'gd': BLUE, 'adam': AQUA, 'adam0': ORANGE}
 FAST = 1e-3       # also reported: the share of runs with gap / r < FAST at the last checkpoint
 TAU = 1e-4        # a preactivation is pinned at the kink when |W_j x_i + b_j| < TAU (|W_j| |x_i| + |b_j|)
+GAP = r'$(\gamma^\star - \gamma_t)/\gamma^\star$'   # the gap, as the paper writes it (gamma* = r on +-r)
 FAST_DROP = .75   # fast: gap / r falls by this many decades over the last two decades of steps,
 FLOOR = 1e-10     # or ends below this (rounding)
 
@@ -698,7 +699,7 @@ def analyze_F(dirs, plt):
                 ax.set_title(MODE_NAME[m], fontsize=10, color=INK)
                 ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
             axes[0].set_ylim(max(lo/3, 1e-12), 1)
-            axes[0].set_ylabel(f'Gap / r ({stat.replace("meanlog", "geometric mean")})')
+            axes[0].set_ylabel(f'{GAP} ({stat.replace("meanlog", "geometric mean")})')
             axes[1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
             fig.text(.45, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, η = {float(d["lr"][0]):g}: k = {int(d["k"])} neurons, '
                      f'n = {int(d["n"])} disk points in R^{int(d["d"])}, first coordinate ±r, the others in the ball of radius '
@@ -728,8 +729,8 @@ def analyze_F(dirs, plt):
                 ax.set_title(MODE_NAME[m], fontsize=10, color=INK)
                 ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
                 ax.legend(loc='lower left', fontsize=6.5, ncol=2)
-            axes[0].set_ylabel('Gap / r (median)')
-            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, spread {sp:g}. Solid: fast runs (gap / r falls by ≥ {FAST_DROP:g} decades '
+            axes[0].set_ylabel(f'{GAP} (median)')
+            fig.text(.5, -.03, f'Run F, {OPT_NAME.get(opt, opt)}, spread {sp:g}. Solid: fast runs (the gap falls by ≥ {FAST_DROP:g} decades '
                      f'over the last two decades of steps, or ends below {FLOOR:g}); dashed: the rest (slow); run counts in brackets.', ha='center', fontsize=8.5, color=MUTED)
             fig.tight_layout()
             save(fig, f'F_fast_slow_{opt}{tag}')
@@ -751,7 +752,7 @@ def analyze_F(dirs, plt):
     ax.set_ylabel('Fast runs (%)')
     ax.set_ylim(-3, 103)
     ax.legend(fontsize=8, loc='upper right')
-    fig.text(.5, -.03, f'Run F: completed runs whose gap / r falls by ≥ {FAST_DROP:g} decades over the last two decades of steps.',
+    fig.text(.5, -.03, f'Run F: completed runs whose gap falls by ≥ {FAST_DROP:g} decades over the last two decades of steps.',
              ha='center', fontsize=8.5, color=MUTED)
     fig.tight_layout()
     save(fig, 'F_fast_share_vs_radius')
@@ -903,7 +904,7 @@ def analyze_W(dirs, plt):
                 ax.set_xscale('log'); ax.set_yscale('log')
                 ax.set_ylim(1e-12, 1)
                 ax.set_title(f'k = {k}, {MODE_NAME[m].lower()}', fontsize=10, color=INK)
-            axes[i, 0].set_ylabel('Gap / r (median)')
+            axes[i, 0].set_ylabel(f'{GAP} (median)')
         for ax in axes[-1]:
             ax.set_xlabel(f'{OPT_NAME.get(opt, opt)} updates')
         axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
@@ -947,7 +948,7 @@ def analyze_W(dirs, plt):
         for ax in axes[-1]:
             ax.set_xlabel('Data radius r (evenly spaced, not to scale)')
         axes[0, 1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5)
-        note = {'fast_share': f'Fast: gap / r falls by ≥ {FAST_DROP:g} decades over the last two decades of steps, '
+        note = {'fast_share': f'Fast: the gap falls by ≥ {FAST_DROP:g} decades over the last two decades of steps, '
                               f'or ends below {FLOOR:g}.',
                 'exponent': 'Median of log10 gap(t/10) − log10 gap(t) at the last checkpoint t, runs with positive gaps. '
                             'Dashed: 1 (gap ∝ 1/t); dotted: gap ∝ 1/ln t over 10⁸–10⁹.',
@@ -1040,7 +1041,7 @@ def analyze_T(folder, plt):
             if i == 0:
                 ax.set_title(title, fontsize=10, color=INK)
             if jcol == 0:
-                ax.set_ylabel(f'r = {r:g}\nmedian (best − margin) / best')
+                ax.set_ylabel(f'r = {r:g}\nmedian {GAP}')
             if i == len(rows)-1:
                 ax.set_xlabel('step t')
             if i == 0 or jcol == 0:
