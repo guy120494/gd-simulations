@@ -120,7 +120,7 @@ def stat_band(ax, t, g, stat, color, label=None, ls='-', lw=1.6, alpha=.13):
 
 TEX = False      # set by --tex: also write editable pgfplots/TikZ figures (via matplot2tikz)
 TEX_FIGS = []    # (name, caption) of the figures saved in this run, in order
-_TEXMAP = {'η': r'$\eta$', 'ε': r'$\epsilon$', 'α': r'$\alpha$', '−': r'$-$', '–': '--', '‖': r'$\Vert$', '×': r'$\times$',
+_TEXMAP = {'η': r'$\eta$', 'ε': r'$\epsilon$', '±': r'$\pm$', 'α': r'$\alpha$', '−': r'$-$', '–': '--', '‖': r'$\Vert$', '×': r'$\times$',
            '·': r'$\cdot$', '≈': r'$\approx$', '~': r'$\sim$', '|': r'$\vert$', '<': r'$<$', '>': r'$>$',
            **{c: f'$^{{{i}}}$' for i, c in enumerate('⁰¹²³⁴⁵⁶⁷⁸⁹')}}
 
@@ -155,6 +155,8 @@ def save_tikz_figure(fig, path):
             for h, label in zip(*ax.get_legend_handles_labels()):
                 if hasattr(h, 'lines'):
                     h.lines[0].set_label(label)
+    for t in list(fig.texts):            # the figure-wide note: save() puts it in the LaTeX caption instead
+        t.remove()
     for t in fig.findobj(Text):          # after PNG/PDF are written, so mutating the figure is safe
         t.set_text(_texify(t.get_text()))
     save_tikz(str(path), figure=fig, encoding='utf-8')
