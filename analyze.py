@@ -140,7 +140,7 @@ PREAMBLE_NOTE = ('% Preamble needed: \\usepackage{pgfplots}, \\usepgfplotslibrar
                  '\\pgfplotsset{compat=newest}\n')
 
 
-def save_tikz_figure(fig, path):
+def save_tikz_figure(fig, path, **tikz):
     """matplotlib figure -> pgfplots/TikZ .tex with matplot2tikz (same pipeline as plot_dist_comparison.py)."""
     from matplotlib.text import Text
     from matplot2tikz import save as save_tikz
@@ -159,7 +159,7 @@ def save_tikz_figure(fig, path):
         t.remove()
     for t in fig.findobj(Text):          # after PNG/PDF are written, so mutating the figure is safe
         t.set_text(_texify(t.get_text()))
-    save_tikz(str(path), figure=fig, encoding='utf-8')
+    save_tikz(str(path), figure=fig, encoding='utf-8', **tikz)
     text = Path(path).read_text(encoding='utf-8')     # tick labels are not Text objects until drawn
     text = ''.join(_TEXMAP[c] if ord(c) > 127 and c in _TEXMAP else c for c in text)
     text = re.sub(r'^\\label\{(.*)\}$', lambda m: '\\label{' +re.sub(r'[^A-Za-z0-9]', '', m.group(1)) + '}',
@@ -168,14 +168,15 @@ def save_tikz_figure(fig, path):
     _clean_tex(str(path))
 
 
-def save(fig, name):
+def save(fig, name, **tikz):
+    """PNG and PDF; with --tex also pgfplots. tikz: matplot2tikz options, e.g. axis_width='\\columnwidth'."""
     FIG.mkdir(exist_ok=True)
     fig.savefig(FIG/f'{name}.png', bbox_inches='tight')
     fig.savefig(FIG/f'{name}.pdf', bbox_inches='tight')
     if TEX:
         (FIG/'tikz').mkdir(exist_ok=True)
         caption = ' '.join(t.get_text() for t in fig.texts)
-        save_tikz_figure(fig, FIG/'tikz'/f'{name}.tex')
+        save_tikz_figure(fig, FIG/'tikz'/f'{name}.tex', **tikz)
         TEX_FIGS.append((name, _texify(caption)))
 
 

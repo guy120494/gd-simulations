@@ -70,12 +70,105 @@ def wide_fast_share(s, plt):
     plt.close(fig)
 
 
+RADII = [0.5, 0.9, 0.95, 1, 1.05, 1.1, 2]        # main-body range; evenly spaced on the x-axis
+
+
+PRINT = {'font.size': 8, 'axes.titlesize': 8.5, 'legend.fontsize': 6.5, 'xtick.labelsize': 7, 'ytick.labelsize': 7,
+         'lines.markersize': 3, 'font.family': 'serif', 'font.serif': ['Times New Roman', 'Times', 'STIXGeneral'],
+         'mathtext.fontset': 'stix'}
+# Drawn at printed size (column 3.25 in, page 6.75 in, ICML) in a Times-like font, for \\includegraphics without scaling.
+# No pgfplots version: matplot2tikz loses the small legend fonts, and the legends then cover the curves.
+
+
+def save_pdf(fig, name):
+    tex, A.TEX = A.TEX, False
+    A.save(fig, name)
+    A.TEX = tex
+
+
+def rate_two_neurons(plt):
+    """Median gap / r against steps for two neurons on +-r (GD, fixed output weights), one line per radius, with 1/t
+    and 1/ln t references. Needs results_compact/results_W_k2_gd.npz (per-run gaps, not divided by r). One column."""
+    d = np.load(A.ROOT/'results_compact'/'results_W_k2_gd.npz')
+    t = d['checkpoints']
+    k = t >= 1e3
+    style = {0.5: ('#173f75', '-'), 0.9: ('#2a6fc4', '-'), 0.95: ('#8fbbef', '-'),    # r < 1: blues, lighter towards 1
+             1.0: ('#f4a77e', '-'), 1.05: ('#eb6834', (0, (4, 2))), 2.0: ('#9c3a10', '-')}  # r >= 1: oranges
+    with plt.rc_context(PRINT):
+        fig, ax = plt.subplots(figsize=(3.25, 2.45))
+        med = {}
+        for r in sorted(np.unique(d['radius'])):
+            g = d['gap'][(d['radius'] == r) & (d['train_output'] == 0)]/r
+            med[float(r)] = np.median(g, 0)
+            c, ls = style[float(r)]
+            ax.plot(t[k], med[float(r)][k], color=c, ls=ls, lw=1.4, label=f'r = {r:g}')
+        j = int(np.searchsorted(t, 1e6))
+        kk = t >= 1e5
+        ax.plot(t[kk], med[0.5][j]*1e6/t[kk], color=A.MUTED, ls=':', lw=1, label=r'$\propto 1/t$')
+        ax.plot(t[kk], med[2.0][j]*np.log(1e6)/np.log(t[kk]), color=A.MUTED, ls='--', lw=1, label=r'$\propto 1/\ln t$')
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        ax.set_xlabel('step t')
+        ax.set_ylabel('median gap / r')
+        ax.legend(loc='lower left', ncol=2)
+        fig.tight_layout()
+        save_pdf(fig, 'paper_rate_two_neurons')
+        plt.close(fig)
+
+
+def factors_fast_share(s, plt):
+    """Share of fast runs against r, one panel per departure from the theory's setting (GD), with the theory's case
+    (2 neurons on +-r, fixed output weights) dashed in every panel. Full page width, 2 x 3 grid."""
+    W, T, F = s['W_width'], s['T_factors'], s['F_wide']
+
+    def series(cells, fmt):
+        return {r: 100*cells[fmt(r)]['frac_fast'] for r in RADII if fmt(r) in cells}
+
+    w = lambda k, m='fixed': series(W[f'gd_k{k}'], lambda r: f'r{r:g}_{m}')
+    tf = lambda c: series(T[c], lambda r: f'r{r:g}')
+    base = w(2)
+    cmap = plt.get_cmap('viridis')
+    panels = (
+        ('Asymmetry', [('$-0.8r$ and $1.2r$', tf('asym1d'), A.BLUE)]),
+        ('More points (1D)', [(f'extra point at {q}r', tf(f'extra{q}'), c) for q, c in
+                              (('3', '#9cc3ef'), ('2', '#5b9be3'), ('1.5', '#2a6fc4'), ('1.2', '#173f75'))]
+         + [('20 points', tf('many1d'), A.ORANGE)]),
+        ('Width (1D)', [(f'{k} neurons', w(k), cmap(.85*i/4)) for i, k in enumerate((3, 4, 10, 100), 1)]),
+        ('Dimension ($\\mathbb{R}^5$)', [('±r on an axis', tf('sym5d'), A.BLUE), ('2 generic points', tf('two5d'), A.ORANGE),
+                            ('20 points', tf('disk'), A.AQUA),
+                            ('10 neurons, 20 points', series(F['gd'], lambda r: f'r{r:g}_fixed'), A.YELLOW)]),
+        ('Output layer', [('trainable output weights', w(2, 'trainable'), A.BLUE)]))
+    with plt.rc_context(PRINT):
+        fig, axes = plt.subplots(2, 3, figsize=(6.75, 4.3), sharey=True)
+        for ax, (title, lines) in zip(axes.flat, panels):
+            for label, ser, c, ls, lw in [('theory', base, A.INK, '--', 1.1)]+[(a, b, cc, '-', 1.3) for a, b, cc in lines]:
+                rs = sorted(ser)
+                ax.plot([RADII.index(r) for r in rs], [ser[r] for r in rs], color=c, ls=ls, lw=lw, marker='o',
+                        label=label)
+            ax.axvline(RADII.index(1), color=A.MUTED, lw=.7, ls=':')
+            ax.set_xticks(range(len(RADII)), [f'{r:g}' for r in RADII])
+            ax.set_title(title, color=A.INK)
+            ax.legend(loc='upper right')
+        axes.flat[-1].remove()
+        for ax in axes[1]:
+            ax.set_xlabel('data radius r (evenly spaced)')
+        axes[0, 2].set_xlabel('data radius r (evenly spaced)')
+        axes[0, 0].set_ylim(-3, 103)
+        for ax in axes[:, 0]:
+            ax.set_ylabel('fast runs (%)')
+        fig.tight_layout()
+        save_pdf(fig, 'paper_factors_fast_share')
+        plt.close(fig)
+
+
 def main():
     A.TEX = True
     plt = A.setup()
     s = json.loads((A.ROOT/'summary.json').read_text())
     width_fast_share(s, plt)
     wide_fast_share(s, plt)
+    rate_two_neurons(plt)
+    factors_fast_share(s, plt)
 
 
 if __name__ == '__main__':
