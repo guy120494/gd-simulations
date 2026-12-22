@@ -196,7 +196,7 @@ def factors_fast_share(s, plt):
             for label, ser, c, ls, lw in [('theory', base, A.INK, '--', 1.1)]+[(a, b, cc, '-', 1.3) for a, b, cc in lines]:
                 rs = sorted(ser)
                 ax.plot([RADII.index(r) for r in rs], [ser[r] for r in rs], color=c, ls=ls, lw=lw, marker='o',
-                        label=label)
+                        label=label, zorder=4 if label == 'theory' else 3)    # theory on top: its 0% must stay visible
             ax.axvline(RADII.index(1), color=A.MUTED, lw=.7, ls=':')
             ax.set_xticks(range(len(RADII)), [f'{r:g}' for r in RADII])
             ax.set_title(title, color=A.INK)
