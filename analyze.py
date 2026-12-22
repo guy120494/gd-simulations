@@ -120,7 +120,7 @@ def stat_band(ax, t, g, stat, color, label=None, ls='-', lw=1.6, alpha=.13):
 
 TEX = False      # set by --tex: also write editable pgfplots/TikZ figures (via matplot2tikz)
 TEX_FIGS = []    # (name, caption) of the figures saved in this run, in order
-_TEXMAP = {'η': r'$\eta$', 'α': r'$\alpha$', '−': r'$-$', '–': '--', '‖': r'$\Vert$', '×': r'$\times$',
+_TEXMAP = {'η': r'$\eta$', 'ε': r'$\epsilon$', 'α': r'$\alpha$', '−': r'$-$', '–': '--', '‖': r'$\Vert$', '×': r'$\times$',
            '·': r'$\cdot$', '≈': r'$\approx$', '~': r'$\sim$', '|': r'$\vert$', '<': r'$<$', '>': r'$>$',
            **{c: f'$^{{{i}}}$' for i, c in enumerate('⁰¹²³⁴⁵⁶⁷⁸⁹')}}
 
@@ -790,7 +790,13 @@ def analyze_F(dirs, plt):
                 axes[i, 0].set_ylabel(f'{OPT_NAME.get(o, o)}\n{ylabel}', fontsize=9)
                 if name != 'exponent':
                     axes[i, 0].set_ylim(-3, 103)
-            axes[0, -1].legend(loc='center left', bbox_to_anchor=(1.02, .5), fontsize=8.5, title='spread')
+            seen = {}                       # every spread, also those missing from the first row (s = 3: Adam only)
+            for ax in axes.flat:
+                for h, lab in zip(*ax.get_legend_handles_labels()):
+                    seen.setdefault(lab, h)
+            labs = sorted(seen, key=lambda q: float(q.split('=')[1]))
+            axes[0, -1].legend([seen[q] for q in labs], labs, loc='center left', bbox_to_anchor=(1.02, .5),
+                               fontsize=8.5, title='spread')
             fig.text(.5, -.01, 'Run F spread sweep: the other d − 1 coordinates lie in the ball of radius s·√d '
                      '(s = 1 is the original data). '+('Dashed: exponent 1 (1/t); dotted: 1/ln t at t ≈ 3·10⁸. '
                                                      if name == 'exponent' else '')+
