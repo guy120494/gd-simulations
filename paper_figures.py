@@ -86,9 +86,12 @@ def save_pdf(fig, name):
     A.TEX = tex
 
 
-def rate_two_neurons(plt):
-    """Median gap / r against steps for two neurons on +-r (GD, fixed output weights), one line per radius, with 1/t
-    and 1/ln t references. Needs results_compact/results_W_k2_gd.npz (per-run gaps, not divided by r). One column."""
+def rate_two_neurons(plt, band=.5):
+    """Gap / r against steps for two neurons on +-r (GD, fixed output weights), one line per radius, with 1/t and 1/ln t
+    references. Below r = 1 only the fast runs (A.is_fast) are averaged; for r >= 1 no run is fast and all runs are.
+    Line: mean of log10(gap / r), i.e. the geometric mean; band: +- `band` std of log10(gap / r). A plain mean +- std does
+    not fit these gaps: their std exceeds their mean, so the band would cross zero. Needs
+    results_compact/results_W_k2_gd.npz (per-run gaps, not divided by r). One column."""
     d = np.load(A.ROOT/'results_compact'/'results_W_k2_gd.npz')
     t = d['checkpoints']
     k = t >= 1e3
@@ -96,20 +99,24 @@ def rate_two_neurons(plt):
              1.0: ('#f4a77e', '-'), 1.05: ('#eb6834', (0, (4, 2))), 2.0: ('#9c3a10', '-')}  # r >= 1: oranges
     with plt.rc_context(PRINT):
         fig, ax = plt.subplots(figsize=(3.25, 2.45))
-        med = {}
+        mean = {}
         for r in sorted(np.unique(d['radius'])):
             g = d['gap'][(d['radius'] == r) & (d['train_output'] == 0)]/r
-            med[float(r)] = np.median(g, 0)
+            fast = A.is_fast(g, t)
+            lg = np.log10(g[fast] if fast.any() else g)
+            m, sd = lg.mean(0), lg.std(0)
+            mean[float(r)] = 10**m
             c, ls = style[float(r)]
-            ax.plot(t[k], med[float(r)][k], color=c, ls=ls, lw=1.4, label=f'r = {r:g}')
+            ax.plot(t[k], 10**m[k], color=c, ls=ls, lw=1.4, label=f'r = {r:g}')
+            ax.fill_between(t[k], 10**(m-band*sd)[k], 10**(m+band*sd)[k], color=c, alpha=.15, lw=0)
         j = int(np.searchsorted(t, 1e6))
         kk = t >= 1e5
-        ax.plot(t[kk], med[0.5][j]*1e6/t[kk], color=A.MUTED, ls=':', lw=1, label=r'$\propto 1/t$')
-        ax.plot(t[kk], med[2.0][j]*np.log(1e6)/np.log(t[kk]), color=A.MUTED, ls='--', lw=1, label=r'$\propto 1/\ln t$')
+        ax.plot(t[kk], mean[0.5][j]*1e6/t[kk], color=A.MUTED, ls=':', lw=1, label=r'$\propto 1/t$')
+        ax.plot(t[kk], mean[2.0][j]*np.log(1e6)/np.log(t[kk]), color=A.MUTED, ls='--', lw=1, label=r'$\propto 1/\ln t$')
         ax.set_xscale('log')
         ax.set_yscale('log')
         ax.set_xlabel('step t')
-        ax.set_ylabel('median gap / r')
+        ax.set_ylabel('gap / r')
         ax.legend(loc='lower left', ncol=2)
         fig.tight_layout()
         save_pdf(fig, 'paper_rate_two_neurons')

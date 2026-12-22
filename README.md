@@ -219,7 +219,7 @@ sbatch run_factors.sbatch many1d disk
 
 `python paper_figures.py` draws the paper's summary figures from `summary.json` alone: `paper_width_fast_share` (fast share against r, one line per width; GD, fixed output weights) and `paper_wide_fast_share` (10 neurons, 20 points in R^5: fast share against r per optimizer, one line per scale of the other coordinates), as PNG/PDF and as pgfplots in `figures/tikz/`.
 
-It also draws the two main-body figures, at printed size in a Times-like font and as PDF only: `paper_rate_two_neurons` (median gap / r against steps for two neurons at each radius; needs `results_compact/results_W_k2_gd.npz`) and `paper_factors_fast_share` (fast share against r, one panel per departure from the theory's setting: asymmetry, more points, width, dimension, trainable output layer).
+It also draws the two main-body figures, at printed size in a Times-like font and as PDF only: `paper_rate_two_neurons` (gap / r against steps for two neurons at each radius: geometric mean ± ½ std of the log over the fast runs below r = 1, over all runs from r = 1 up; needs `results_compact/results_W_k2_gd.npz`) and `paper_factors_fast_share` (fast share against r, one panel per departure from the theory's setting: asymmetry, more points, width, dimension, trainable output layer).
 
 `python run_wide.py test` runs its self-tests: the kernel against numpy for all optimizers, ( k = 2, d = 1 ) against run E's kernel, and the distance against run E's exact 1-D margin, the 1-D kink path against the pattern enumeration, a 2-D ray search, and rotation invariance.
 
