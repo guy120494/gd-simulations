@@ -123,6 +123,51 @@ def rate_two_neurons(plt, band=.5):
         plt.close(fig)
 
 
+def rate_histogram(plt, skip=(1.05,)):
+    """Per-run decay of the gap over the last two decades of training, log10 gap(1e7) - log10 gap(1e9), for two neurons
+    on +-r (GD, fixed output weights): one stacked panel per radius, bars split at the fast cut (A.FAST_DROP), with the
+    values of 1/ln t and 1/t marked. Runs that end within A.FLOOR of 0 (counted fast) are put in the last bin.
+    Needs results_compact/results_W_k2_gd.npz. One column."""
+    d = np.load(A.ROOT/'results_compact'/'results_W_k2_gd.npz')
+    t = d['checkpoints']
+    j7 = int(np.searchsorted(t, t[-1]//100))
+    radii = [r for r in sorted(float(r) for r in np.unique(d['radius'])) if r not in skip]   # r = 1.05 looks like r = 1
+    edges = np.arange(-.3, 3.45, .1)
+    lnt = np.log10(np.log(t[-1])/np.log(t[j7]))           # 1/ln t over the window: about 0.11 decades
+    with plt.rc_context(PRINT):
+        fig, axes = plt.subplots(len(radii), 1, figsize=(3.25, .52*len(radii)+.75), sharex=True, sharey=True)
+        for ax, r in zip(axes, radii):
+            g = d['gap'][(d['radius'] == r) & (d['train_output'] == 0)]/r
+            with np.errstate(invalid='ignore', divide='ignore'):
+                x = np.log10(g[:, j7])-np.log10(g[:, -1])
+            floor = np.abs(g[:, -1]) < A.FLOOR
+            x = np.clip(np.where(floor | ~np.isfinite(x), edges[-1], x), edges[0], edges[-1]-1e-9)
+            h, _ = np.histogram(x, edges)
+            share = 100*h/len(g)
+            mid = (edges[:-1]+edges[1:])/2
+            fast_bin = edges[:-1] >= A.FAST_DROP-1e-9
+            ax.bar(mid[~fast_bin], share[~fast_bin], width=.1, color=A.ORANGE, lw=0)
+            ax.bar(mid[fast_bin], share[fast_bin], width=.1, color=A.BLUE, lw=0)
+            for v, ls in ((lnt, ':'), (2, ':'), (A.FAST_DROP, '--')):
+                ax.axvline(v, color=A.MUTED, lw=.8, ls=ls)
+            nf = int(np.sum(A.is_fast(g, t)))
+            ax.text(.99, .9, f'$r = {r:g}$:  {round(100*nf/len(g))}% fast', transform=ax.transAxes, ha='right',
+                    va='top', fontsize=7, color=A.INK)
+            ax.set_ylim(0, 105)
+            ax.set_yticks([0, 50, 100])
+            ax.grid(axis='x', visible=False)
+            ax.set_axisbelow(True)
+        top = axes[0]
+        for v, lab in ((lnt, r'$1/\ln t$'), (A.FAST_DROP, 'cut'), (2, r'$1/t$')):
+            top.text(v, 112, lab, ha='center', va='bottom', fontsize=7, color=A.MUTED)
+        axes[len(radii)//2].set_ylabel('runs (%)')
+        axes[-1].set_xlim(edges[0], edges[-1])
+        axes[-1].set_xlabel(r'decades the gap falls from $t = 10^7$ to $10^9$')
+        fig.tight_layout(h_pad=.3)
+        save_pdf(fig, 'paper_rate_histogram')
+        plt.close(fig)
+
+
 def factors_fast_share(s, plt):
     """Share of fast runs against r, one panel per departure from the theory's setting (GD), with the theory's case
     (2 neurons on +-r, fixed output weights) dashed in every panel. Full page width, 2 x 3 grid."""
@@ -175,6 +220,7 @@ def main():
     width_fast_share(s, plt)
     wide_fast_share(s, plt)
     rate_two_neurons(plt)
+    rate_histogram(plt)
     factors_fast_share(s, plt)
 
 
