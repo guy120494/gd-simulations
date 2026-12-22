@@ -162,6 +162,7 @@ def save_tikz_figure(fig, path, **tikz):
     save_tikz(str(path), figure=fig, encoding='utf-8', **tikz)
     text = Path(path).read_text(encoding='utf-8')     # tick labels are not Text objects until drawn
     text = ''.join(_TEXMAP[c] if ord(c) > 127 and c in _TEXMAP else c for c in text)
+    text = re.sub(r'\\\(.*?\\\)', lambda m: m.group(0).replace(r'\_', '_'), text)   # matplot2tikz escapes _ in math too
     text = re.sub(r'^\\label\{(.*)\}$', lambda m: '\\label{' +re.sub(r'[^A-Za-z0-9]', '', m.group(1)) + '}',
                   text, flags=re.M)          # label names must not contain TeX specials
     Path(path).write_text(PREAMBLE_NOTE + text, encoding='utf-8')
